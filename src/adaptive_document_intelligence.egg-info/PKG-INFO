@@ -3,4 +3,4 @@ Name: adaptive-document-intelligence
 Version: 0.1.0
 Summary: An adaptive document intelligence agent with RAG and persistent memory
 Requires-Python: <3.14,>=3.13
-Requires-Dist: fastapi<1,>=0.142.2
+Requires-Dist: fastapi[standard]<1,>=0.142.2

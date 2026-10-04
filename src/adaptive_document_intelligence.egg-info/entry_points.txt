@@ -1,0 +1,2 @@
+[console_scripts]
+serve = adaptive_document_intelligence.src:app
