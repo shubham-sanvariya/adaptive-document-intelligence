@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "adaptive-document-intelligence"
+version = "0.1.0"
+description = "An adaptive document intelligence agent with RAG and persistent memory"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "fastapi>=0.142.2,<1"
+]

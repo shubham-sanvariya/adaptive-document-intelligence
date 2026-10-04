@@ -1,0 +1,7 @@
+README.md
+pyproject.toml
+src/adaptive_document_intelligence.egg-info/PKG-INFO
+src/adaptive_document_intelligence.egg-info/SOURCES.txt
+src/adaptive_document_intelligence.egg-info/dependency_links.txt
+src/adaptive_document_intelligence.egg-info/requires.txt
+src/adaptive_document_intelligence.egg-info/top_level.txt
