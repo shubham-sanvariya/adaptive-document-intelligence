@@ -4,3 +4,6 @@ Version: 0.1.0
 Summary: An adaptive document intelligence agent with RAG and persistent memory
 Requires-Python: <3.14,>=3.13
 Requires-Dist: fastapi[standard]<1,>=0.142.2
+Requires-Dist: sqlalchemy>=2.0.0
+Requires-Dist: psycopg[binary]>=3.0.0
+Requires-Dist: pgvector>=0.2.0

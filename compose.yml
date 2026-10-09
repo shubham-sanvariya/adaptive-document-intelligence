@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: adaptive_postgres
+    restart: always
+    environment:
+      POSTGRES_DB: adaptive_documents
+      POSTGRES_USER: adaptive_user
+      POSTGRES_PASSWORD: 12345
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+volumes:
+  postgres_data:
