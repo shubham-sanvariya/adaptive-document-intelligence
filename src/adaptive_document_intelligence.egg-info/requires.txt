@@ -2,3 +2,4 @@ fastapi[standard]<1,>=0.142.2
 sqlalchemy>=2.0.0
 psycopg[binary]>=3.0.0
 pgvector>=0.2.0
+pydantic-settings>=2.15.0

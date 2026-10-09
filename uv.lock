@@ -10,6 +10,7 @@ dependencies = [
     { name = "fastapi", extra = ["standard"] },
     { name = "pgvector" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "pydantic-settings" },
     { name = "sqlalchemy" },
 ]
 
@@ -18,6 +19,7 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.142.2,<1" },
     { name = "pgvector", specifier = ">=0.2.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.0.0" },
+    { name = "pydantic-settings", specifier = ">=2.15.0" },
     { name = "sqlalchemy", specifier = ">=2.0.0" },
 ]
 

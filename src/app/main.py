@@ -1,12 +1,65 @@
-from fastapi import FastAPI
-from .schemas import Document
+from fastapi import Depends, FastAPI, Query, status, HTTPException
+from sqlalchemy.orm import Session
+from sqlalchemy import select
+from app.db.database import get_db
+from app.models.document import Document
+from app.schemas import DocumentCreate, DocumentResponse
 
 app = FastAPI()
 
-@app.get("/")
-def read_get():
-    return {"Hello" : "World"}
 
-@app.post("/documents")
-def create_doc(doc: Document):
+@app.post(
+    "/documents",
+    response_model=DocumentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_document(
+    payload: DocumentCreate,
+    db: Session = Depends(get_db),
+):
+    doc = Document(
+        title=payload.title,
+        content=payload.content,
+        source=payload.source,
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
     return doc
+
+@app.get(
+    "/documents/{document_id}",
+    response_model=DocumentResponse,
+    status_code=status.HTTP_200_OK
+)
+def get_document_by_id(document_id : int,db : Session = Depends(get_db)):
+    doc = db.get(Document, document_id)
+    if doc is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with id {document_id} not found"
+        )
+    return doc
+
+@app.get(
+    "/documents",
+    response_model=list[DocumentResponse],
+    status_code=status.HTTP_200_OK
+)
+def get_documents(
+    skip: int = Query(default=0, ge=0, description="Number of documents to skip"),
+    limit: int = Query(
+        default=20,
+        ge=1,
+        le=100,
+        description="Maximum number of documents to return (1–100)",
+    ),
+    db: Session = Depends(get_db),
+):
+    stmt = (
+        select(Document)
+        .order_by(Document.created_at.desc())
+        .offset(skip)
+        .limit(limit)
+    )
+    return db.execute(stmt).scalars().all()

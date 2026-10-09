@@ -9,3 +9,6 @@ src/adaptive_document_intelligence.egg-info/top_level.txt
 src/app/__init__.py
 src/app/main.py
 src/app/schemas.py
+src/app/db/__init__.py
+src/app/db/database.py
+src/app/db/models.py
