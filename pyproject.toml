@@ -17,3 +17,9 @@ dependencies = [
 
 [project.scripts]
 serve = "adaptive_document_intelligence.src:app"
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.13.1",
+    "pytest>=9.1.1",
+]

@@ -58,7 +58,7 @@ def get_documents(
 ):
     stmt = (
         select(Document)
-        .order_by(Document.created_at.desc())
+        .order_by(Document.created_at.desc(), Document.id.desc())
         .offset(skip)
         .limit(limit)
     )

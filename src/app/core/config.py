@@ -15,6 +15,7 @@ class Settings(BaseSettings):
 
     # Database
     DATABASE_URL: str
+    TEST_DATABASE_URL: str
 
     # Add more as needed:
     # OPENAI_API_KEY: str
