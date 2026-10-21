@@ -4,9 +4,9 @@ from sqlalchemy import select
 from app.db.database import get_db
 from app.models.document import Document
 from app.schemas import DocumentCreate, DocumentResponse
+from app.services.document_ingestion import ingest_document_chunks
 
 app = FastAPI()
-
 
 @app.post(
     "/documents",
@@ -23,7 +23,18 @@ def create_document(
         source=payload.source,
     )
     db.add(doc)
-    db.commit()
+    db.flush()  # get doc.id without committing
+
+    try:
+        ingest_document_chunks(db, doc)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create document",
+        )
+
     db.refresh(doc)
     return doc
 

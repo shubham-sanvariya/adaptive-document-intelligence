@@ -2,6 +2,46 @@ from datetime import datetime
 # ---------------------------------------------------------------------------
 # Creation
 # ---------------------------------------------------------------------------
+from sqlalchemy import select
+
+from app.models import DocumentChunk
+
+
+def test_create_document_persists_chunks(client, db_session):
+    # 1. Build a document with > 1000 characters so it splits into multiple chunks.
+    long_content = "The quick brown fox jumps over the lazy dog. " * 50
+    assert len(long_content) > 1000
+    payload = {
+        "title": "Long document",
+        "content": long_content,
+        "source": "pytest",
+    }
+
+    # 2. POST it.
+    response = client.post("/documents", json=payload)
+    assert response.status_code == 201
+    body = response.json()
+    document_id = body["id"]
+
+    # 3. Fetch chunks belonging *only* to this new document.
+    chunks = (
+        db_session.execute(
+            select(DocumentChunk)
+            .where(DocumentChunk.document_id == document_id)
+            .order_by(DocumentChunk.chunk_index)
+        )
+        .scalars()
+        .all()
+    )
+
+    # 4. Multiple chunks exist.
+    assert len(chunks) > 1
+
+    # 5. Indices start at 0 and increase sequentially.
+    assert [c.chunk_index for c in chunks] == list(range(len(chunks)))
+
+    # 6. Every chunk references the new document.
+    assert all(c.document_id == document_id for c in chunks)
 
 def test_create_document_returns_201_with_saved_fields(client):
     payload = {

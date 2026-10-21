@@ -16,4 +16,13 @@ src/app/db/database.py
 src/app/db/models.py
 src/app/models/__init__.py
 src/app/models/document.py
+src/app/models/document_chunk.py
+src/app/services/chunking.py
+src/app/services/document_ingestion.py
+src/app/services/embedding.py
+tests/test_chunking.py
+tests/test_document_chunks.py
+tests/test_document_ingestion.py
 tests/test_documents.py
+tests/test_embedding.py
+tests/test_integration.py

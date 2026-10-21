@@ -15,11 +15,11 @@ class Settings(BaseSettings):
 
     # Database
     DATABASE_URL: str
-    TEST_DATABASE_URL: str
+    TEST_DATABASE_URL : str
+    
+    # Embeddings
+    OLLAMA_BASE_URL: str = "http://localhost:11434"
+    EMBEDDING_MODEL: str = "nomic-embed-text"
 
-    # Add more as needed:
-    # OPENAI_API_KEY: str
-    # SECRET_KEY: str
 
-
-settings = Settings() # type: ignore
+settings = Settings()  # type: ignore[call-arg]

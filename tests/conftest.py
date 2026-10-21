@@ -13,6 +13,20 @@ import app.models  # noqa: F401 — register models with Base.metadata
 
 TEST_DB_NAME = "adaptive_documents_test"
 
+FAKE_EMBEDDING = [0.1] * 768
+
+
+@pytest.fixture(autouse=True)
+def mock_embedding(monkeypatch):
+    """Prevent tests from calling real Ollama."""
+    def fake_embedding(_text: str) -> list[float]:
+        return FAKE_EMBEDDING
+
+    monkeypatch.setattr(
+        "app.services.document_ingestion.generate_embedding",
+        fake_embedding,
+    )
+
 
 @pytest.fixture(scope="session")
 def test_engine():

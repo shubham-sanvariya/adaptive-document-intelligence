@@ -23,3 +23,8 @@ dev = [
     "httpx2>=2.13.1",
     "pytest>=9.1.1",
 ]
+[tool.pytest.ini_options]
+addopts = "-m 'not integration'"
+markers = [
+    "integration: tests that require external services (Ollama, real DBs)",
+]
