@@ -13,11 +13,6 @@ def ingest_document_chunks(
     chunk_size: int = 1000,
     overlap: int = 150,
 ) -> list[DocumentChunk]:
-    """Split a document's content into chunks, embed each chunk,
-    and stage them in the session.
-
-    Does NOT commit. The caller owns the transaction.
-    """
     pieces = chunk_text(document.content, chunk_size=chunk_size, overlap=overlap)
 
     chunks: list[DocumentChunk] = []
@@ -26,11 +21,10 @@ def ingest_document_chunks(
             document_id=document.id,
             chunk_index=index,
             content=piece,
-            embedding=generate_embedding(piece),
+            embedding=generate_embedding(piece),  # per-chunk, not per-document
         )
         chunks.append(chunk)
 
     db.add_all(chunks)
     db.flush()
-
     return chunks

@@ -1,3 +1,4 @@
+from unittest.mock import MagicMock
 from urllib.parse import urlparse
 
 import pytest
@@ -18,14 +19,17 @@ FAKE_EMBEDDING = [0.1] * 768
 
 @pytest.fixture(autouse=True)
 def mock_embedding(monkeypatch):
-    """Prevent tests from calling real Ollama."""
-    def fake_embedding(_text: str) -> list[float]:
-        return FAKE_EMBEDDING
+    """Mock embedding generation across the test suite.
 
+    Uses a MagicMock so tests can inspect call args/counts via
+    `mock_embedding.call_args_list` if needed.
+    """
+    mock = MagicMock(return_value=FAKE_EMBEDDING)
     monkeypatch.setattr(
         "app.services.document_ingestion.generate_embedding",
-        fake_embedding,
+        mock,
     )
+    return mock
 
 
 @pytest.fixture(scope="session")
