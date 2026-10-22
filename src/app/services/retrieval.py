@@ -10,16 +10,21 @@ def search_similar_chunks(
     query: str,
     *,
     limit: int = 5,
-) -> list[DocumentChunk]:
+) -> list[tuple[DocumentChunk, float]]:
+    """Return (chunk, cosine_distance) pairs ordered by distance ascending.
+
+    Chunks without embeddings are excluded. Does not call any language model.
+    """
     query_vec = generate_embedding(query)
 
-    distance = DocumentChunk.embedding.cosine_distance(query_vec)
+    distance = DocumentChunk.embedding.cosine_distance(query_vec).label("distance")
 
     stmt = (
-        select(DocumentChunk)
+        select(DocumentChunk, distance)
         .where(DocumentChunk.embedding.is_not(None))
         .order_by(distance)
         .limit(limit)
     )
 
-    return list(db.execute(stmt).scalars().all())
+    rows = db.execute(stmt).all()
+    return [(chunk, float(dist)) for chunk, dist in rows]

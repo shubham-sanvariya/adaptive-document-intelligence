@@ -1,5 +1,7 @@
 from unittest.mock import patch
 
+import pytest
+
 from app.models import Document, DocumentChunk
 from app.services.retrieval import search_similar_chunks
 
@@ -8,21 +10,20 @@ DIM = 768
 
 
 def _unit(index: int) -> list[float]:
-    """A unit vector with 1.0 at position `index` and 0.0 elsewhere."""
     v = [0.0] * DIM
     v[index] = 1.0
     return v
 
 
 def _make_document(db_session, title: str = "Doc") -> Document:
-    doc = Document(title=title, content="placeholder content")
+    doc = Document(title=title, content="placeholder")
     db_session.add(doc)
     db_session.commit()
     db_session.refresh(doc)
     return doc
 
 
-def _make_chunk(db_session, document: Document, index: int, content: str, embedding) -> DocumentChunk:
+def _make_chunk(db_session, document, index, content, embedding):
     chunk = DocumentChunk(
         document_id=document.id,
         chunk_index=index,
@@ -35,10 +36,6 @@ def _make_chunk(db_session, document: Document, index: int, content: str, embedd
     return chunk
 
 
-# ---------------------------------------------------------------------------
-# 1. Relevant chunks are returned
-# ---------------------------------------------------------------------------
-
 def test_relevant_chunks_are_returned(db_session):
     doc = _make_document(db_session)
     chunk = _make_chunk(db_session, doc, 0, "relevant content", _unit(0))
@@ -47,24 +44,18 @@ def test_relevant_chunks_are_returned(db_session):
         "app.services.retrieval.generate_embedding",
         return_value=_unit(0),
     ):
-        results = search_similar_chunks(db_session, "irrelevant query text")
+        results = search_similar_chunks(db_session, "query")
 
     assert len(results) == 1
-    assert results[0].id == chunk.id
-    assert results[0].content == "relevant content"
+    returned_chunk, distance = results[0]
+    assert returned_chunk.id == chunk.id
+    assert returned_chunk.content == "relevant content"
+    assert distance == pytest.approx(0.0, abs=1e-6)
 
-
-# ---------------------------------------------------------------------------
-# 2. Ordering by cosine distance
-# ---------------------------------------------------------------------------
 
 def test_results_are_ordered_by_cosine_distance(db_session):
     doc = _make_document(db_session)
 
-    # Query vector will be _unit(0).
-    # - closest: unit(0)          → distance 0
-    # - middle:  unit(0) + unit(1) → cosine distance ≈ 0.293
-    # - farthest: unit(1)         → distance 1.0 (orthogonal)
     identical = _make_chunk(db_session, doc, 0, "identical", _unit(0))
 
     mixed_vec = [0.0] * DIM
@@ -78,14 +69,16 @@ def test_results_are_ordered_by_cosine_distance(db_session):
         "app.services.retrieval.generate_embedding",
         return_value=_unit(0),
     ):
-        results = search_similar_chunks(db_session, "anything", limit=10)
+        results = search_similar_chunks(db_session, "query", limit=10)
 
-    assert [r.id for r in results] == [identical.id, middle.id, orthogonal.id]
+    ordered_ids = [c.id for c, _ in results]
+    assert ordered_ids == [identical.id, middle.id, orthogonal.id]
 
+    distances = [d for _, d in results]
+    assert distances[0] < distances[1] < distances[2]
+    assert distances[0] == pytest.approx(0.0, abs=1e-6)
+    assert distances[2] == pytest.approx(1.0, abs=1e-6)
 
-# ---------------------------------------------------------------------------
-# 3. Result count respects limit
-# ---------------------------------------------------------------------------
 
 def test_results_respect_limit(db_session):
     doc = _make_document(db_session)
@@ -96,19 +89,15 @@ def test_results_respect_limit(db_session):
         "app.services.retrieval.generate_embedding",
         return_value=_unit(0),
     ):
-        results = search_similar_chunks(db_session, "anything", limit=3)
+        results = search_similar_chunks(db_session, "query", limit=3)
 
     assert len(results) == 3
 
 
-# ---------------------------------------------------------------------------
-# 4. Chunks without embeddings aren't returned
-# ---------------------------------------------------------------------------
-
 def test_chunks_without_embeddings_are_excluded(db_session):
     doc = _make_document(db_session)
-
     with_emb = _make_chunk(db_session, doc, 0, "has embedding", _unit(0))
+
     without_emb = DocumentChunk(
         document_id=doc.id,
         chunk_index=1,
@@ -122,30 +111,22 @@ def test_chunks_without_embeddings_are_excluded(db_session):
         "app.services.retrieval.generate_embedding",
         return_value=_unit(0),
     ):
-        results = search_similar_chunks(db_session, "anything", limit=10)
+        results = search_similar_chunks(db_session, "query", limit=10)
 
-    result_ids = {r.id for r in results}
+    result_ids = {c.id for c, _ in results}
     assert with_emb.id in result_ids
     assert without_emb.id not in result_ids
 
-
-# ---------------------------------------------------------------------------
-# 5. Empty database returns an empty list
-# ---------------------------------------------------------------------------
 
 def test_empty_database_returns_empty_list(db_session):
     with patch(
         "app.services.retrieval.generate_embedding",
         return_value=_unit(0),
     ):
-        results = search_similar_chunks(db_session, "anything")
+        results = search_similar_chunks(db_session, "query")
 
     assert results == []
 
-
-# ---------------------------------------------------------------------------
-# 6. Query text is passed to the embedding function
-# ---------------------------------------------------------------------------
 
 def test_query_text_is_passed_to_generate_embedding(db_session):
     with patch(

@@ -2,6 +2,22 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+class SearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=2000)
+    limit: int = Field(default=5, ge=1, le=50)
+
+
+class SearchResult(BaseModel):
+    document_id: int
+    chunk_id: int
+    chunk_index: int
+    content: str
+    distance: float
+
+
+class SearchResponse(BaseModel):
+    query: str
+    results: list[SearchResult]
 
 class DocumentCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)

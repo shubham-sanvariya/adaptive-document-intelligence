@@ -3,10 +3,36 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 from app.db.database import get_db
 from app.models.document import Document
-from app.schemas import DocumentCreate, DocumentResponse
+from app.schemas import DocumentCreate, DocumentResponse, SearchRequest, SearchResponse, SearchResult
 from app.services.document_ingestion import ingest_document_chunks
+from app.services.retrieval import search_similar_chunks
 
 app = FastAPI()
+
+@app.post(
+    "/search",
+    response_model=SearchResponse,
+    status_code=status.HTTP_200_OK,
+)
+def search_documents(
+    body: SearchRequest,
+    db: Session = Depends(get_db),
+):
+    pairs = search_similar_chunks(db, body.query, limit=body.limit)
+
+    return SearchResponse(
+        query=body.query,
+        results=[
+            SearchResult(
+                document_id=chunk.document_id,
+                chunk_id=chunk.id,
+                chunk_index=chunk.chunk_index,
+                content=chunk.content,
+                distance=distance,
+            )
+            for chunk, distance in pairs
+        ],
+    )
 
 @app.post(
     "/documents",
