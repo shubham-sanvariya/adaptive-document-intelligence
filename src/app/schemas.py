@@ -19,6 +19,23 @@ class SearchResponse(BaseModel):
     query: str
     results: list[SearchResult]
 
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    limit: int = Field(default=5, ge=1, le=50)
+
+
+class AskSource(BaseModel):
+    document_id: int
+    chunk_id: int
+    chunk_index: int
+    content: str
+
+
+class AskResponse(BaseModel):
+    question: str
+    answer: str
+    sources: list[AskSource]
+
 class DocumentCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     content: str = Field(min_length=1)

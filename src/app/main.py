@@ -3,11 +3,55 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 from app.db.database import get_db
 from app.models.document import Document
-from app.schemas import DocumentCreate, DocumentResponse, SearchRequest, SearchResponse, SearchResult
+from app.schemas import AskRequest, AskResponse, AskSource, DocumentCreate, DocumentResponse, SearchRequest, SearchResponse, SearchResult
 from app.services.document_ingestion import ingest_document_chunks
+from app.services.generation import generate_answer
 from app.services.retrieval import search_similar_chunks
 
 app = FastAPI()
+
+@app.post(
+    "/ask",
+    response_model=AskResponse,
+    status_code=status.HTTP_200_OK,
+)
+def ask(
+    payload: AskRequest,
+    db: Session = Depends(get_db),
+):
+    pairs = search_similar_chunks(db, payload.question, limit=payload.limit)
+
+    if not pairs:
+        return AskResponse(
+            question=payload.question,
+            answer=(
+                "I don't have enough indexed information to answer that question. "
+                "Please add relevant documents first."
+            ),
+            sources=[],
+        )
+
+    context = "\n\n".join(
+        f"[document_id={chunk.document_id}, chunk_index={chunk.chunk_index}]\n"
+        f"{chunk.content}"
+        for chunk, _ in pairs
+    )
+
+    answer = generate_answer(payload.question, context)
+
+    return AskResponse(
+        question=payload.question,
+        answer=answer,
+        sources=[
+            AskSource(
+                document_id=chunk.document_id,
+                chunk_id=chunk.id,
+                chunk_index=chunk.chunk_index,
+                content=chunk.content,
+            )
+            for chunk, _ in pairs
+        ],
+    )
 
 @app.post(
     "/search",
