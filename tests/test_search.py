@@ -134,3 +134,29 @@ def test_search_limit_below_minimum_returns_422(client):
 def test_search_limit_above_maximum_returns_422(client):
     response = client.post("/search", json={"query": "x", "limit": 51})
     assert response.status_code == 422
+
+def test_search_whitespace_only_query_returns_422(client):
+    response = client.post("/search", json={"query": "   \n\t ", "limit": 5})
+    assert response.status_code == 422
+
+
+def test_search_strips_surrounding_whitespace(client, db_session):
+    _make_document_with_chunks(db_session, [
+        (0, "Some content.", _unit(0)),
+    ])
+
+    with patch(
+        "app.services.retrieval.generate_embedding",
+        return_value=_unit(0),
+    ) as mock_embed:
+        response = client.post(
+            "/search",
+            json={"query": "  What is content?  ", "limit": 5},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    # The endpoint received the stripped query and echoed it back.
+    assert body["query"] == "What is content?"
+    # And the stripped value reached the embedding service.
+    mock_embed.assert_called_once_with("What is content?")

@@ -295,3 +295,34 @@ def test_ask_sources_match_retrieved_chunks(client, db_session):
     assert cv["invalid_citations"] == [
         {"document_id": 999, "chunk_index": 99}
     ]
+
+def test_ask_whitespace_only_question_returns_422(client):
+    response = client.post("/ask", json={"question": "   \n\t ", "limit": 5})
+    assert response.status_code == 422
+
+
+def test_ask_strips_surrounding_whitespace(client, db_session):
+    doc, _ = _make_document_with_chunks(db_session, [
+        (0, "Some content.", _unit(0)),
+    ])
+
+    answer_text = "Answer."
+
+    with patch(
+        "app.services.retrieval.generate_embedding",
+        return_value=_unit(0),
+    ) as mock_embed, patch(
+        "app.services.generation.httpx.post",
+        return_value=_mock_generation_response(answer_text),
+    ):
+        response = client.post(
+            "/ask",
+            json={"question": "  What is leave?  ", "limit": 5},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    # The endpoint received the stripped question and echoed it back.
+    assert body["question"] == "What is leave?"
+    # And the stripped value reached the embedding service.
+    mock_embed.assert_called_once_with("What is leave?")

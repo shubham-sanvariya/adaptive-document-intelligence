@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 class InvalidCitationOut(BaseModel):
     document_id: int
@@ -15,6 +15,13 @@ class CitationValidationOut(BaseModel):
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
     limit: int = Field(default=5, ge=1, le=50)
+
+    @field_validator("query", mode="before")
+    @classmethod
+    def _strip_and_require_nonblank(cls, v):
+        if isinstance(v, str):
+            v = v.strip()
+        return v
 
 
 class SearchResult(BaseModel):
@@ -32,6 +39,14 @@ class SearchResponse(BaseModel):
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     limit: int = Field(default=5, ge=1, le=50)
+
+    @field_validator("question", mode="before")
+    @classmethod
+    def _strip_and_require_nonblank(cls, v):
+        # Only act on strings; let Pydantic handle type errors itself.
+        if isinstance(v, str):
+            v = v.strip()
+        return v
 
 
 class AskSource(BaseModel):
