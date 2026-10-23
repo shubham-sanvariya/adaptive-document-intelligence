@@ -3,7 +3,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 from app.db.database import get_db
 from app.models.document import Document
-from app.schemas import AskRequest, AskResponse, AskSource, DocumentCreate, DocumentResponse, SearchRequest, SearchResponse, SearchResult
+from app.schemas import AskRequest, AskResponse, AskSource, CitationValidationOut, DocumentCreate, DocumentResponse, InvalidCitationOut, SearchRequest, SearchResponse, SearchResult
+from app.services.citations import validate_citations
 from app.services.document_ingestion import ingest_document_chunks
 from app.services.generation import generate_answer
 from app.services.retrieval import search_similar_chunks
@@ -21,6 +22,7 @@ def ask(
 ):
     pairs = search_similar_chunks(db, payload.question, limit=payload.limit)
 
+    # Empty retrieval: no context, no model call.
     if not pairs:
         return AskResponse(
             question=payload.question,
@@ -29,15 +31,24 @@ def ask(
                 "Please add relevant documents first."
             ),
             sources=[],
+            citation_validation=CitationValidationOut(
+                has_citations=False,
+                all_valid=True,
+                invalid_citations=[],
+            ),
         )
+
+    chunks = [chunk for chunk, _ in pairs]
 
     context = "\n\n".join(
         f"[document_id={chunk.document_id}, chunk_index={chunk.chunk_index}]\n"
         f"{chunk.content}"
-        for chunk, _ in pairs
+        for chunk in chunks
     )
 
     answer = generate_answer(payload.question, context)
+
+    report = validate_citations(answer, chunks)
 
     return AskResponse(
         question=payload.question,
@@ -49,8 +60,19 @@ def ask(
                 chunk_index=chunk.chunk_index,
                 content=chunk.content,
             )
-            for chunk, _ in pairs
+            for chunk in chunks
         ],
+        citation_validation=CitationValidationOut(
+            has_citations=bool(report.valid or report.invalid),
+            all_valid=report.all_valid,
+            invalid_citations=[
+                InvalidCitationOut(
+                    document_id=c.document_id,
+                    chunk_index=c.chunk_index,
+                )
+                for c in report.invalid
+            ],
+        ),
     )
 
 @app.post(

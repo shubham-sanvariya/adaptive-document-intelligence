@@ -2,6 +2,16 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+class InvalidCitationOut(BaseModel):
+    document_id: int
+    chunk_index: int
+
+
+class CitationValidationOut(BaseModel):
+    has_citations: bool
+    all_valid: bool
+    invalid_citations: list[InvalidCitationOut]
+
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
     limit: int = Field(default=5, ge=1, le=50)
@@ -35,6 +45,7 @@ class AskResponse(BaseModel):
     question: str
     answer: str
     sources: list[AskSource]
+    citation_validation: CitationValidationOut
 
 class DocumentCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
