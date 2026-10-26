@@ -1,7 +1,10 @@
 from unittest.mock import MagicMock, patch
 
+import httpx
+
 
 from app.models import Document, DocumentChunk
+from app.services.errors import OllamaUnavailableError
 
 
 DIM = 768
@@ -326,3 +329,52 @@ def test_ask_strips_surrounding_whitespace(client, db_session):
     assert body["question"] == "What is leave?"
     # And the stripped value reached the embedding service.
     mock_embed.assert_called_once_with("What is leave?")
+
+def test_ask_returns_503_when_embedding_service_unavailable(client):
+    with patch(
+        "app.services.retrieval.generate_embedding",
+        side_effect=OllamaUnavailableError("embedding service down"),
+    ):
+        response = client.post("/ask", json={"question": "anything"})
+
+    assert response.status_code == 503
+    assert "embedding service" in response.json()["detail"].lower()
+
+
+def test_ask_returns_503_when_generation_service_unavailable(client, db_session):
+    _make_document_with_chunks(db_session, [
+        (0, "Some content.", _unit(0)),
+    ])
+
+    with patch(
+        "app.services.retrieval.generate_embedding",
+        return_value=_unit(0),
+    ), patch(
+        "app.services.generation.httpx.post",
+        side_effect=httpx.ConnectError("refused"),
+    ):
+        response = client.post("/ask", json={"question": "q"})
+
+    assert response.status_code == 503
+    assert "generation service" in response.json()["detail"].lower()
+
+
+def test_ask_returns_502_when_generation_returns_bad_response(client, db_session):
+    _make_document_with_chunks(db_session, [
+        (0, "Some content.", _unit(0)),
+    ])
+
+    with patch(
+        "app.services.retrieval.generate_embedding",
+        return_value=_unit(0),
+    ), patch(
+        "app.services.generation.httpx.post",
+        return_value=MagicMock(
+            raise_for_status=MagicMock(return_value=None),
+            json=MagicMock(return_value={"unexpected": "shape"}),
+        ),
+    ):
+        response = client.post("/ask", json={"question": "q"})
+
+    assert response.status_code == 502
+    assert "response shape" in response.json()["detail"].lower()

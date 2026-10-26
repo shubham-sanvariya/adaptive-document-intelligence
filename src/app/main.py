@@ -1,4 +1,5 @@
-from fastapi import Depends, FastAPI, Query, status, HTTPException
+from fastapi import Depends, FastAPI, Query, Request, status, HTTPException
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import select
 from app.db.database import get_db
@@ -6,10 +7,26 @@ from app.models.document import Document
 from app.schemas import AskRequest, AskResponse, AskSource, CitationValidationOut, DocumentCreate, DocumentResponse, InvalidCitationOut, SearchRequest, SearchResponse, SearchResult
 from app.services.citations import validate_citations
 from app.services.document_ingestion import ingest_document_chunks
+from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 from app.services.generation import generate_answer
 from app.services.retrieval import search_similar_chunks
 
 app = FastAPI()
+
+@app.exception_handler(OllamaUnavailableError)
+async def ollama_unavailable_handler(request: Request, exc: OllamaUnavailableError):
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": str(exc)},
+    )
+
+
+@app.exception_handler(OllamaBadResponseError)
+async def ollama_bad_response_handler(request: Request, exc: OllamaBadResponseError):
+    return JSONResponse(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        content={"detail": str(exc)},
+    )
 
 @app.post(
     "/ask",
@@ -117,15 +134,8 @@ def create_document(
     db.add(doc)
     db.flush()  # get doc.id without committing
 
-    try:
-        ingest_document_chunks(db, doc)
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to create document",
-        )
+    ingest_document_chunks(db, doc)
+    db.commit()
 
     db.refresh(doc)
     return doc

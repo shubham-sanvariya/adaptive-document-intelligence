@@ -1,10 +1,12 @@
 from datetime import datetime
+from unittest.mock import patch
 # ---------------------------------------------------------------------------
 # Creation
 # ---------------------------------------------------------------------------
 from sqlalchemy import select
 
 from app.models import DocumentChunk
+from app.services.errors import OllamaUnavailableError
 
 
 def test_create_document_persists_chunks(client, db_session):
@@ -245,3 +247,16 @@ def test_list_documents_ordered_newest_first(client):
     body = client.get("/documents").json()
 
     assert [d["id"] for d in body] == [second["id"], first["id"]]
+
+def test_create_document_returns_503_when_embedding_service_unavailable(client):
+    with patch(
+        "app.services.document_ingestion.generate_embedding",
+        side_effect=OllamaUnavailableError("embedding service down"),
+    ):
+        response = client.post(
+            "/documents",
+            json={"title": "T", "content": "x"},
+        )
+
+    assert response.status_code == 503
+    assert "embedding service" in response.json()["detail"].lower()

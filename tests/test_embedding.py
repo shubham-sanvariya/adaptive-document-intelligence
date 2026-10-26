@@ -4,9 +4,10 @@ import httpx
 import pytest
 
 from app.services.embedding import EXPECTED_DIMENSIONS, generate_embedding
+from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 
 
-def _mock_response(*, status_code: int = 200, json_data=None) -> MagicMock:
+def _mock_response(*, status_code=200, json_data=None) -> MagicMock:
     resp = MagicMock(spec=httpx.Response)
     resp.status_code = status_code
     resp.json.return_value = json_data or {"embeddings": [[0.1] * EXPECTED_DIMENSIONS]}
@@ -67,37 +68,57 @@ def test_whitespace_only_text_raises_value_error():
         generate_embedding("   \n\t  ")
 
 
-# ---------------------------------------------------------------------------
-# HTTP errors
-# ---------------------------------------------------------------------------
-
-def test_http_error_propagates():
+def test_http_error_raises_ollama_unavailable():
     with patch(
         "app.services.embedding.httpx.post",
         return_value=_mock_response(status_code=500),
     ):
-        with pytest.raises(httpx.HTTPStatusError):
+        with pytest.raises(OllamaUnavailableError, match="embedding service"):
             generate_embedding("some text")
 
 
-def test_network_error_propagates():
+def test_network_error_raises_ollama_unavailable():
     with patch(
         "app.services.embedding.httpx.post",
         side_effect=httpx.ConnectError("connection refused"),
     ):
-        with pytest.raises(httpx.ConnectError):
+        with pytest.raises(OllamaUnavailableError, match="embedding service"):
             generate_embedding("some text")
 
 
-# ---------------------------------------------------------------------------
-# Dimension mismatch
-# ---------------------------------------------------------------------------
-
-def test_unexpected_dimension_raises_informative_error():
-    wrong_vector = [0.1] * 512
+def test_timeout_raises_ollama_unavailable():
     with patch(
         "app.services.embedding.httpx.post",
-        return_value=_mock_response(json_data={"embeddings": [wrong_vector]}),
+        side_effect=httpx.TimeoutException("timed out"),
     ):
-        with pytest.raises(ValueError, match="768"):
+        with pytest.raises(OllamaUnavailableError):
+            generate_embedding("some text")
+
+
+def test_malformed_json_raises_ollama_bad_response():
+    bad_response = MagicMock(spec=httpx.Response)
+    bad_response.raise_for_status.return_value = None
+    bad_response.json.side_effect = ValueError("Expecting value")
+
+    with patch("app.services.embedding.httpx.post", return_value=bad_response):
+        with pytest.raises(OllamaBadResponseError, match="invalid JSON"):
+            generate_embedding("some text")
+
+
+def test_unexpected_dimension_raises_ollama_bad_response():
+    wrong = [0.1] * 512
+    with patch(
+        "app.services.embedding.httpx.post",
+        return_value=_mock_response(json_data={"embeddings": [wrong]}),
+    ):
+        with pytest.raises(OllamaBadResponseError, match="768"):
+            generate_embedding("some text")
+
+
+def test_wrong_json_shape_raises_ollama_bad_response():
+    with patch(
+        "app.services.embedding.httpx.post",
+        return_value=_mock_response(json_data={"unexpected": "shape"}),
+    ):
+        with pytest.raises(OllamaBadResponseError, match="response shape"):
             generate_embedding("some text")

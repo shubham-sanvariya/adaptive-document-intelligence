@@ -2,6 +2,8 @@ from unittest.mock import patch
 
 import pytest
 
+from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
+
 
 DIM = 768
 
@@ -160,3 +162,24 @@ def test_search_strips_surrounding_whitespace(client, db_session):
     assert body["query"] == "What is content?"
     # And the stripped value reached the embedding service.
     mock_embed.assert_called_once_with("What is content?")
+
+def test_search_returns_503_when_ollama_unavailable(client):
+    with patch(
+        "app.services.retrieval.generate_embedding",
+        side_effect=OllamaUnavailableError("embedding service down"),
+    ):
+        response = client.post("/search", json={"query": "anything"})
+
+    assert response.status_code == 503
+    assert "embedding service" in response.json()["detail"].lower()
+
+
+def test_search_returns_502_when_ollama_returns_bad_response(client):
+    with patch(
+        "app.services.retrieval.generate_embedding",
+        side_effect=OllamaBadResponseError("unexpected shape"),
+    ):
+        response = client.post("/search", json={"query": "anything"})
+
+    assert response.status_code == 502
+    assert "unexpected shape" in response.json()["detail"].lower()

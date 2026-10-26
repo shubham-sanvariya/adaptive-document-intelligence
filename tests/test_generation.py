@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from app.core.config import settings
+from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 from app.services.generation import (
     _build_messages,
     _SYSTEM_PROMPT,
@@ -106,38 +107,6 @@ def test_request_includes_question_and_context():
     assert question in user_content
     assert context in user_content
 
-
-# ---------------------------------------------------------------------------
-# Error handling
-# ---------------------------------------------------------------------------
-
-def test_http_error_propagates():
-    with patch(
-        "app.services.generation.httpx.post",
-        return_value=_mock_response(status_code=500),
-    ):
-        with pytest.raises(httpx.HTTPStatusError):
-            generate_answer("q", "ctx")
-
-
-def test_network_error_propagates():
-    with patch(
-        "app.services.generation.httpx.post",
-        side_effect=httpx.ConnectError("connection refused"),
-    ):
-        with pytest.raises(httpx.ConnectError):
-            generate_answer("q", "ctx")
-
-
-def test_unexpected_response_structure_raises_informative_error():
-    with patch(
-        "app.services.generation.httpx.post",
-        return_value=_mock_response(json_data={"unexpected": "shape"}),
-    ):
-        with pytest.raises(ValueError, match="Unexpected response shape"):
-            generate_answer("q", "ctx")
-
-
 # ---------------------------------------------------------------------------
 # Prompt contents (tested without HTTP at all)
 # ---------------------------------------------------------------------------
@@ -181,3 +150,39 @@ def test_build_messages_places_question_and_context_in_user_message():
     assert messages[1]["role"] == "user"
     assert question in messages[1]["content"]
     assert context in messages[1]["content"]
+
+def test_http_error_raises_ollama_unavailable():
+    with patch(
+        "app.services.generation.httpx.post",
+        return_value=_mock_response(status_code=500),
+    ):
+        with pytest.raises(OllamaUnavailableError):
+            generate_answer("q", "ctx")
+
+
+def test_network_error_raises_ollama_unavailable():
+    with patch(
+        "app.services.generation.httpx.post",
+        side_effect=httpx.ConnectError("refused"),
+    ):
+        with pytest.raises(OllamaUnavailableError):
+            generate_answer("q", "ctx")
+
+
+def test_malformed_json_raises_ollama_bad_response():
+    bad_response = MagicMock(spec=httpx.Response)
+    bad_response.raise_for_status.return_value = None
+    bad_response.json.side_effect = ValueError("bad json")
+
+    with patch("app.services.generation.httpx.post", return_value=bad_response):
+        with pytest.raises(OllamaBadResponseError, match="invalid JSON"):
+            generate_answer("q", "ctx")
+
+
+def test_unexpected_response_structure_raises_ollama_bad_response():
+    with patch(
+        "app.services.generation.httpx.post",
+        return_value=_mock_response(json_data={"unexpected": "shape"}),
+    ):
+        with pytest.raises(OllamaBadResponseError, match="response shape"):
+            generate_answer("q", "ctx")

@@ -1,6 +1,10 @@
 import httpx
 
 from app.core.config import settings
+from app.services.errors import (
+    OllamaBadResponseError,
+    OllamaUnavailableError,
+)
 
 REQUEST_TIMEOUT_SECONDS = 120  # generation can take longer than embedding
 
@@ -42,11 +46,6 @@ def _build_messages(question: str, context: str) -> list[dict[str, str]]:
 
 
 def generate_answer(question: str, context: str) -> str:
-    """Generate an answer to `question` using `context` as grounding.
-
-    Sends a non-streaming chat request to Ollama. Returns the assistant's
-    reply as a string. Raises ValueError on unexpected response shape.
-    """
     if not question.strip():
         raise ValueError("question must not be empty")
 
@@ -57,21 +56,32 @@ def generate_answer(question: str, context: str) -> str:
         "stream": False,
     }
 
-    response = httpx.post(url, json=payload, timeout=REQUEST_TIMEOUT_SECONDS)
-    response.raise_for_status()
+    try:
+        response = httpx.post(url, json=payload, timeout=REQUEST_TIMEOUT_SECONDS)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise OllamaUnavailableError(
+            f"Could not reach the generation service: {exc.__class__.__name__}"
+        ) from exc
 
-    data = response.json()
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise OllamaBadResponseError(
+            f"Generation service returned invalid JSON: {exc}"
+        ) from exc
 
     try:
         content = data["message"]["content"]
     except (KeyError, TypeError) as exc:
-        raise ValueError(
-            f"Unexpected response shape from Ollama: {data!r}"
+        raise OllamaBadResponseError(
+            f"Unexpected response shape from generation service: {data!r}"
         ) from exc
 
     if not isinstance(content, str):
-        raise ValueError(
-            f"Expected 'message.content' to be a string, got {type(content).__name__}: {content!r}"
+        raise OllamaBadResponseError(
+            f"Expected 'message.content' to be a string, got "
+            f"{type(content).__name__}: {content!r}"
         )
 
     return content
