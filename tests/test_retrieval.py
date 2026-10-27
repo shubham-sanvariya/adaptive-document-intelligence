@@ -136,3 +136,47 @@ def test_query_text_is_passed_to_generate_embedding(db_session):
         search_similar_chunks(db_session, "how much vacation can I take?")
 
     mock_embed.assert_called_once_with("how much vacation can I take?")
+
+def test_search_returns_chunks_from_multiple_documents(db_session):
+    # Two separate documents, each with one relevant chunk.
+    doc_a = _make_document(db_session, title="Doc A")
+    doc_b = _make_document(db_session, title="Doc B")
+
+    chunk_a = _make_chunk(db_session, doc_a, 0, "chunk in A", _unit(0))
+    chunk_b = _make_chunk(db_session, doc_b, 0, "chunk in B", _unit(1))
+
+    with patch(
+        "app.services.retrieval.generate_embedding",
+        return_value=_unit(0),
+    ):
+        results = search_similar_chunks(db_session, "query", limit=5)
+
+    assert len(results) == 2
+    returned_chunks = [c for c, _ in results]
+    returned_doc_ids = {c.document_id for c in returned_chunks}
+
+    assert returned_doc_ids == {doc_a.id, doc_b.id}
+    assert {c.id for c in returned_chunks} == {chunk_a.id, chunk_b.id}
+
+def test_equal_distances_are_ordered_by_chunk_id(db_session):
+    # Single document. Two chunks with the SAME embedding → identical distance.
+    doc = _make_document(db_session)
+
+    chunk_first = _make_chunk(db_session, doc, 0, "first chunk", _unit(0))
+    chunk_second = _make_chunk(db_session, doc, 1, "second chunk", _unit(0))
+
+    # Confirm the setup: both chunks have identical embeddings.
+    assert chunk_first.embedding == chunk_second.embedding
+
+    with patch(
+        "app.services.retrieval.generate_embedding",
+        return_value=_unit(0),
+    ):
+        results = search_similar_chunks(db_session, "query", limit=10)
+
+    assert len(results) == 2
+    assert results[0][1] == pytest.approx(results[1][1])  # distances equal
+
+    # Tiebreaker: lower chunk id first.
+    returned_ids = [c.id for c, _ in results]
+    assert returned_ids == [chunk_first.id, chunk_second.id]
