@@ -22,7 +22,7 @@ def search_similar_chunks(
     stmt = (
         select(DocumentChunk, distance)
         .where(DocumentChunk.embedding.is_not(None))
-        .order_by(distance)
+        .order_by(distance, DocumentChunk.id)
         .limit(limit)
     )
 
