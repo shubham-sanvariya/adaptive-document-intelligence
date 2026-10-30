@@ -1,12 +1,14 @@
 from itertools import combinations
+import json
 import logging
 from venv import logger
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from app.core.config import settings
 
 from app.services.claims import ExtractedClaim
+from app.services.contradictions import Contradiction
 from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 
 class _LLMContradictionFinding(BaseModel):
@@ -243,3 +245,79 @@ def _call_ollama(messages: list[dict[str, str]]) -> str:
         )
 
     return content
+
+
+def detect_contradictions(
+    claims: list[ExtractedClaim],
+    *,
+    max_pairs: int = 50,
+    min_confidence: float = 0.0,
+) -> list[Contradiction]:
+    """Detect potential contradictions among `claims`.
+
+    The LLM classifies pairs as contradictory or not; the application
+    owns claim identity, source references, and object construction.
+    Claims returned in `Contradiction` objects are the caller's original
+    `ExtractedClaim` instances, not reconstructed from model output.
+
+    Raises:
+      - ValueError if min_confidence is outside [0.0, 1.0], or if the
+        pair count exceeds max_pairs.
+      - OllamaUnavailableError on transport failures.
+      - OllamaBadResponseError on invalid or incomplete model output.
+    """
+    if not (0.0 <= min_confidence <= 1.0):
+        raise ValueError("min_confidence must be between 0.0 and 1.0")
+
+    if len(claims) < 2:
+        return []
+
+    pairs = _generate_pairs(claims, max_pairs=max_pairs)
+    if not pairs:
+        return []
+
+    messages = _build_messages(pairs)
+    raw_content = _call_ollama(messages)
+
+    try:
+        parsed = json.loads(raw_content)
+    except json.JSONDecodeError:
+        logger.warning(
+            "Contradiction detection: response content is not valid JSON"
+        )
+        raise OllamaBadResponseError(
+            "Contradiction detection service returned an invalid response"
+        ) from None
+
+    try:
+        validated = _LLMContradictionResponse.model_validate(parsed)
+    except ValidationError as exc:
+        logger.warning(
+            "Contradiction detection: schema validation failed (%d errors)",
+            exc.error_count(),
+        )
+        raise OllamaBadResponseError(
+            "Contradiction detection service returned an invalid response"
+        ) from None
+
+    _validate_pair_coverage(validated.findings, len(pairs))
+
+    by_index = {f.pair_index: f for f in validated.findings}
+
+    results: list[Contradiction] = []
+    for i, (a, b) in enumerate(pairs):
+        f = by_index[i]
+        if not f.contradicts:
+            continue
+        if f.confidence < min_confidence:
+            continue
+        results.append(
+            Contradiction(
+                claim_a=a,        # original claim, not model-reconstructed
+                claim_b=b,        # original claim, not model-reconstructed
+                explanation=f.explanation,
+                confidence=f.confidence,
+            )
+        )
+
+    return results

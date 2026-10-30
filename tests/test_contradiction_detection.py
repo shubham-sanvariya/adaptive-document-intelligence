@@ -8,7 +8,7 @@ from unittest.mock import patch
 from app.core.config import settings
 
 from app.services.claims import ExtractedClaim
-from app.services.contradiction_detection import _CONTRADICTION_DETECTION_PROMPT, REQUEST_TIMEOUT_SECONDS, _LLMContradictionFinding, _build_messages, _call_ollama, _generate_pairs, _validate_pair_coverage
+from app.services.contradiction_detection import _CONTRADICTION_DETECTION_PROMPT, REQUEST_TIMEOUT_SECONDS, _LLMContradictionFinding, _build_messages, _call_ollama, _generate_pairs, _validate_pair_coverage, detect_contradictions
 from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 
 
@@ -774,3 +774,350 @@ def test_transport_error_logs_class_name_only(caplog):
     # ...but not the sensitive details from str(exc).
     assert "SECRET" not in all_logs
     assert "internal/path" not in all_logs
+
+
+def _finding_dict(pair_index: int, contradicts: bool = True, confidence: float = 0.9) -> dict:
+    return {
+        "pair_index": pair_index,
+        "contradicts": contradicts,
+        "explanation": "test explanation",
+        "confidence": confidence,
+    }
+
+
+def _response_json(*findings: dict) -> str:
+    import json
+    return json.dumps({"findings": list(findings)})
+
+# ---------------------------------------------------------------------------
+# Argument validation
+# ---------------------------------------------------------------------------
+
+def test_min_confidence_below_zero_raises():
+    with pytest.raises(ValueError, match="min_confidence"):
+        detect_contradictions(_claims(2), min_confidence=-0.1)
+
+
+def test_min_confidence_above_one_raises():
+    with pytest.raises(ValueError, match="min_confidence"):
+        detect_contradictions(_claims(2), min_confidence=1.1)
+
+
+def test_min_confidence_boundaries_accepted():
+    # Will hit the short-circuit for <2 claims, but the validation must pass.
+    detect_contradictions([], min_confidence=0.0)
+    detect_contradictions([], min_confidence=1.0)
+
+
+# ---------------------------------------------------------------------------
+# Empty / singleton inputs
+# ---------------------------------------------------------------------------
+
+def test_empty_claims_returns_empty_list():
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+    ) as mock_call:
+        result = detect_contradictions([])
+
+    assert result == []
+    mock_call.assert_not_called()
+
+
+def test_single_claim_returns_empty_list():
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+    ) as mock_call:
+        result = detect_contradictions([_claim()])
+
+    assert result == []
+    mock_call.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Happy path
+# ---------------------------------------------------------------------------
+
+def test_single_contradiction_returned():
+    a = _claim("Employees get 20 days.", document_id=1)
+    b = _claim("Employees get 25 days.", document_id=2)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=_response_json(
+            _finding_dict(pair_index=0, contradicts=True, confidence=0.9),
+        ),
+    ):
+        result = detect_contradictions([a, b])
+
+    assert len(result) == 1
+    c = result[0]
+    assert c.claim_a is a
+    assert c.claim_b is b
+    assert c.confidence == 0.9
+    assert c.explanation == "test explanation"
+
+
+def test_multiple_contradictions_returned():
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=2)
+    c = _claim("C", document_id=3)
+
+    # 3 pairs: (a,b)=0, (a,c)=1, (b,c)=2
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=_response_json(
+            _finding_dict(pair_index=0, contradicts=True, confidence=0.9),
+            _finding_dict(pair_index=1, contradicts=False, confidence=0.9),
+            _finding_dict(pair_index=2, contradicts=True, confidence=0.8),
+        ),
+    ):
+        result = detect_contradictions([a, b, c])
+
+    assert len(result) == 2
+    # Pair 0 was flagged, pair 2 was flagged.
+    assert result[0].claim_a is a
+    assert result[0].claim_b is b
+    assert result[1].claim_a is b
+    assert result[1].claim_b is c
+
+
+# ---------------------------------------------------------------------------
+# Filtering
+# ---------------------------------------------------------------------------
+
+def test_non_contradictions_excluded():
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=2)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=_response_json(
+            _finding_dict(pair_index=0, contradicts=False, confidence=0.9),
+        ),
+    ):
+        result = detect_contradictions([a, b])
+
+    assert result == []
+
+
+def test_low_confidence_below_threshold_excluded():
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=2)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=_response_json(
+            _finding_dict(pair_index=0, contradicts=True, confidence=0.4),
+        ),
+    ):
+        result = detect_contradictions([a, b], min_confidence=0.5)
+
+    assert result == []
+
+
+def test_at_threshold_included():
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=2)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=_response_json(
+            _finding_dict(pair_index=0, contradicts=True, confidence=0.5),
+        ),
+    ):
+        result = detect_contradictions([a, b], min_confidence=0.5)
+
+    assert len(result) == 1
+
+
+# ---------------------------------------------------------------------------
+# Source attribution — must come from application, not model
+# ---------------------------------------------------------------------------
+
+def test_claims_are_original_instances():
+    a = _claim("A", document_id=100, chunk_index=1)
+    b = _claim("B", document_id=200, chunk_index=2)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=_response_json(
+            _finding_dict(pair_index=0, contradicts=True, confidence=0.9),
+        ),
+    ):
+        result = detect_contradictions([a, b])
+
+    assert len(result) == 1
+    # Identity — the exact same objects the caller passed in.
+    assert result[0].claim_a is a
+    assert result[0].claim_b is b
+    # And their source identifiers are intact.
+    assert result[0].claim_a.document_id == 100
+    assert result[0].claim_b.document_id == 200
+
+
+def test_reversed_pairing_follows_input_order():
+    # Ensure claim_a corresponds to the first element of the pair,
+    # claim_b to the second — regardless of which "sounds" like A.
+    a = _claim("First", document_id=1)
+    b = _claim("Second", document_id=2)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=_response_json(
+            _finding_dict(pair_index=0, contradicts=True, confidence=0.9),
+        ),
+    ):
+        result = detect_contradictions([a, b])
+
+    assert result[0].claim_a is a
+    assert result[0].claim_b is b
+
+
+def test_multi_pair_lookups_use_correct_index():
+    # 4 claims → 6 pairs. Only flag the pair at index 4.
+    # Pairs (from combinations): (0,1)=0, (0,2)=1, (0,3)=2, (1,2)=3, (1,3)=4, (2,3)=5
+    claims = _claims(4)
+    a, b, c, d = claims
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=_response_json(
+            _finding_dict(pair_index=0, contradicts=False),
+            _finding_dict(pair_index=1, contradicts=False),
+            _finding_dict(pair_index=2, contradicts=False),
+            _finding_dict(pair_index=3, contradicts=False),
+            _finding_dict(pair_index=4, contradicts=True, confidence=0.9),
+            _finding_dict(pair_index=5, contradicts=False),
+        ),
+    ):
+        result = detect_contradictions(claims)
+
+    assert len(result) == 1
+    # Pair at index 4 = (claims[1], claims[3]) = (b, d)
+    assert result[0].claim_a is b
+    assert result[0].claim_b is d
+
+
+# ---------------------------------------------------------------------------
+# Malformed model output
+# ---------------------------------------------------------------------------
+
+def test_non_json_content_raises_bad_response():
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=2)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value="not json at all",
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            detect_contradictions([a, b])
+
+
+def test_schema_violation_raises_bad_response():
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=2)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value='{"findings": [{"unexpected": "shape"}]}',
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            detect_contradictions([a, b])
+
+
+def test_extra_field_raises_bad_response():
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=2)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value='{"findings": [{"pair_index": 0, "contradicts": true, "explanation": "x", "confidence": 0.9, "extra": 1}]}',
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            detect_contradictions([a, b])
+
+
+def test_missing_finding_raises_bad_response():
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=2)
+    c = _claim("C", document_id=3)
+
+    # 3 pairs expected, only 2 findings returned.
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=_response_json(
+            _finding_dict(pair_index=0),
+            _finding_dict(pair_index=1),
+        ),
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            detect_contradictions([a, b, c])
+
+
+def test_out_of_range_pair_index_raises_bad_response():
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=2)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=_response_json(
+            _finding_dict(pair_index=5),  # only 1 pair expected
+        ),
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            detect_contradictions([a, b])
+
+
+def test_duplicate_pair_index_raises_bad_response():
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=2)
+    c = _claim("C", document_id=3)
+
+    # 3 pairs expected, but pair_index=0 appears twice and 2 is missing.
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=_response_json(
+            _finding_dict(pair_index=0),
+            _finding_dict(pair_index=0),
+            _finding_dict(pair_index=1),
+        ),
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            detect_contradictions([a, b, c])
+
+
+# ---------------------------------------------------------------------------
+# Transport failures propagate
+# ---------------------------------------------------------------------------
+
+def test_ollama_unavailable_propagates():
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=2)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        side_effect=OllamaUnavailableError("down"),
+    ):
+        with pytest.raises(OllamaUnavailableError):
+            detect_contradictions([a, b])
+
+
+# ---------------------------------------------------------------------------
+# Error message safety
+# ---------------------------------------------------------------------------
+
+def test_error_message_is_generic_for_malformed_response():
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=2)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value="garbage",
+    ):
+        with pytest.raises(OllamaBadResponseError) as excinfo:
+            detect_contradictions([a, b])
+
+    msg = str(excinfo.value).lower()
+    assert "invalid response" in msg
+    assert "garbage" not in msg
