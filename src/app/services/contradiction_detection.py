@@ -1,10 +1,13 @@
 from itertools import combinations
+import logging
 from venv import logger
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from app.core.config import settings
 
 from app.services.claims import ExtractedClaim
-from app.services.errors import OllamaBadResponseError
+from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 
 class _LLMContradictionFinding(BaseModel):
     """The model's assessment of ONE claim pair."""
@@ -166,3 +169,77 @@ def _build_messages(
         {"role": "system", "content": _CONTRADICTION_DETECTION_PROMPT.strip()},
         {"role": "user", "content": user_content},
     ]
+
+
+logger = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT_SECONDS = 120
+
+
+def _call_ollama(messages: list[dict[str, str]]) -> str:
+    """POST `messages` to Ollama's /api/chat and return the response content.
+
+    Returns only the assistant's text content — the caller is responsible
+    for parsing and validating it (e.g., as JSON).
+
+    Raises:
+      - OllamaUnavailableError on transport failures (connection, timeout,
+        non-2xx HTTP status).
+      - OllamaBadResponseError when the response envelope is malformed,
+        content is missing, non-string, or empty.
+
+    Logs diagnostic details (exception class name, no raw content) at
+    WARNING level; client-facing messages are generic.
+    """
+    url = f"{settings.OLLAMA_BASE_URL}/api/chat"
+    payload = {
+        "model": settings.GENERATION_MODEL,
+        "messages": messages,
+        "stream": False,
+        "format": "json",
+    }
+
+    try:
+        response = httpx.post(url, json=payload, timeout=REQUEST_TIMEOUT_SECONDS)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "Contradiction detection transport failure: %s",
+            type(exc).__name__,
+        )
+        raise OllamaUnavailableError(
+            "Could not reach the contradiction detection service"
+        ) from exc
+
+    try:
+        data = response.json()
+    except ValueError as exc:
+        logger.warning(
+            "Contradiction detection non-JSON envelope: %s",
+            type(exc).__name__,
+        )
+        raise OllamaBadResponseError(
+            "Contradiction detection service returned an invalid response"
+        ) from exc
+
+    try:
+        content = data["message"]["content"]
+    except (KeyError, TypeError):
+        logger.warning("Contradiction detection unexpected envelope shape")
+        raise OllamaBadResponseError(
+            "Contradiction detection service returned an invalid response"
+        ) from None
+
+    if not isinstance(content, str):
+        logger.warning("Contradiction detection non-string content")
+        raise OllamaBadResponseError(
+            "Contradiction detection service returned an invalid response"
+        )
+
+    if not content.strip():
+        logger.warning("Contradiction detection returned empty content")
+        raise OllamaBadResponseError(
+            "Contradiction detection service returned an invalid response"
+        )
+
+    return content

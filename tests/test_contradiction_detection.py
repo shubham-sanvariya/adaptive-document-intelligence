@@ -1,10 +1,15 @@
 import json
+from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
+from unittest.mock import patch
+from app.core.config import settings
+
 from app.services.claims import ExtractedClaim
-from app.services.contradiction_detection import _CONTRADICTION_DETECTION_PROMPT, _LLMContradictionFinding, _build_messages, _generate_pairs, _validate_pair_coverage
-from app.services.errors import OllamaBadResponseError
+from app.services.contradiction_detection import _CONTRADICTION_DETECTION_PROMPT, REQUEST_TIMEOUT_SECONDS, _LLMContradictionFinding, _build_messages, _call_ollama, _generate_pairs, _validate_pair_coverage
+from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 
 
 # ---------------------------------------------------------------------------
@@ -488,3 +493,284 @@ def test_user_message_is_plain_text_not_embedded_json():
     # The user message is not itself JSON.
     with pytest.raises(json.JSONDecodeError):
         json.loads(user)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _messages() -> list[dict[str, str]]:
+    return [
+        {"role": "system", "content": "test system"},
+        {"role": "user", "content": "test user"},
+    ]
+
+
+def _mock_envelope(content: str) -> MagicMock:
+    """Mock a well-formed Ollama response envelope."""
+    return MagicMock(
+        spec=httpx.Response,
+        raise_for_status=MagicMock(return_value=None),
+        json=MagicMock(return_value={
+            "message": {"role": "assistant", "content": content}
+        }),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Successful response
+# ---------------------------------------------------------------------------
+
+def test_call_ollama_returns_content():
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=_mock_envelope('{"findings": []}'),
+    ):
+        result = _call_ollama(_messages())
+
+    assert result == '{"findings": []}'
+
+
+def test_call_ollama_returns_unstripped_content():
+    # The helper should not strip; the caller does that.
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=_mock_envelope('  {"findings": []}  '),
+    ):
+        result = _call_ollama(_messages())
+
+    assert result == '  {"findings": []}  '
+
+
+# ---------------------------------------------------------------------------
+# Request contents
+# ---------------------------------------------------------------------------
+
+def test_call_ollama_uses_configured_model():
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=_mock_envelope("ok"),
+    ) as mock_post:
+        _call_ollama(_messages())
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["json"]["model"] == settings.GENERATION_MODEL
+
+
+def test_call_ollama_targets_api_chat_endpoint():
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=_mock_envelope("ok"),
+    ) as mock_post:
+        _call_ollama(_messages())
+
+    args, _ = mock_post.call_args
+    assert args[0] == f"{settings.OLLAMA_BASE_URL}/api/chat"
+
+
+def test_call_ollama_sends_stream_false():
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=_mock_envelope("ok"),
+    ) as mock_post:
+        _call_ollama(_messages())
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["json"]["stream"] is False
+
+
+def test_call_ollama_requests_json_format():
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=_mock_envelope("ok"),
+    ) as mock_post:
+        _call_ollama(_messages())
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["json"]["format"] == "json"
+
+
+def test_call_ollama_uses_expected_timeout():
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=_mock_envelope("ok"),
+    ) as mock_post:
+        _call_ollama(_messages())
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["timeout"] == REQUEST_TIMEOUT_SECONDS
+    assert REQUEST_TIMEOUT_SECONDS == 120
+
+
+def test_call_ollama_passes_messages_through():
+    messages = _messages()
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=_mock_envelope("ok"),
+    ) as mock_post:
+        _call_ollama(messages)
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["json"]["messages"] == messages
+
+
+# ---------------------------------------------------------------------------
+# Transport failures -> OllamaUnavailableError
+# ---------------------------------------------------------------------------
+
+def test_connection_error_raises_unavailable():
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        side_effect=httpx.ConnectError("refused"),
+    ):
+        with pytest.raises(OllamaUnavailableError):
+            _call_ollama(_messages())
+
+
+def test_timeout_raises_unavailable():
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        side_effect=httpx.ReadTimeout("timed out"),
+    ):
+        with pytest.raises(OllamaUnavailableError):
+            _call_ollama(_messages())
+
+
+def test_http_status_error_raises_unavailable():
+    bad = MagicMock(spec=httpx.Response)
+    bad.raise_for_status.side_effect = httpx.HTTPStatusError(
+        "500",
+        request=httpx.Request("POST", "http://x"),
+        response=bad,
+    )
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=bad,
+    ):
+        with pytest.raises(OllamaUnavailableError):
+            _call_ollama(_messages())
+
+
+# ---------------------------------------------------------------------------
+# Malformed responses -> OllamaBadResponseError
+# ---------------------------------------------------------------------------
+
+def test_invalid_json_envelope_raises_bad_response():
+    bad = MagicMock(spec=httpx.Response)
+    bad.raise_for_status.return_value = None
+    bad.json.side_effect = ValueError("not json")
+
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=bad,
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            _call_ollama(_messages())
+
+
+def test_missing_message_key_raises_bad_response():
+    bad = MagicMock(
+        spec=httpx.Response,
+        raise_for_status=MagicMock(return_value=None),
+        json=MagicMock(return_value={"unexpected": "shape"}),
+    )
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=bad,
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            _call_ollama(_messages())
+
+
+def test_missing_content_key_raises_bad_response():
+    bad = MagicMock(
+        spec=httpx.Response,
+        raise_for_status=MagicMock(return_value=None),
+        json=MagicMock(return_value={"message": {"role": "assistant"}}),
+    )
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=bad,
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            _call_ollama(_messages())
+
+
+def test_non_string_content_raises_bad_response():
+    bad = MagicMock(
+        spec=httpx.Response,
+        raise_for_status=MagicMock(return_value=None),
+        json=MagicMock(return_value={"message": {"content": 42}}),
+    )
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=bad,
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            _call_ollama(_messages())
+
+
+def test_empty_content_raises_bad_response():
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=_mock_envelope(""),
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            _call_ollama(_messages())
+
+
+def test_whitespace_only_content_raises_bad_response():
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=_mock_envelope("   \n\t "),
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            _call_ollama(_messages())
+
+
+# ---------------------------------------------------------------------------
+# Safe error messages and logging
+# ---------------------------------------------------------------------------
+
+def test_transport_error_message_is_generic():
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        side_effect=httpx.ConnectError("refused at /internal/path?token=SECRET"),
+    ):
+        with pytest.raises(OllamaUnavailableError) as excinfo:
+            _call_ollama(_messages())
+
+    msg = str(excinfo.value)
+    assert "SECRET" not in msg
+    assert "internal/path" not in msg
+    assert "refused" not in msg
+
+
+def test_bad_response_error_message_is_generic():
+    with patch(
+        "app.services.contradiction_detection.httpx.post",
+        return_value=_mock_envelope(""),
+    ):
+        with pytest.raises(OllamaBadResponseError) as excinfo:
+            _call_ollama(_messages())
+
+    msg = str(excinfo.value)
+    assert "invalid response" in msg.lower()
+
+
+def test_transport_error_logs_class_name_only(caplog):
+    with caplog.at_level("WARNING", logger="app.services.contradiction_detection"):
+        with patch(
+            "app.services.contradiction_detection.httpx.post",
+            side_effect=httpx.ConnectError("refused at /internal/path?token=SECRET"),
+        ):
+            with pytest.raises(OllamaUnavailableError):
+                _call_ollama(_messages())
+
+    # The log should contain the exception class name...
+    all_logs = " ".join(r.message for r in caplog.records)
+    assert "ConnectError" in all_logs
+
+    # ...but not the sensitive details from str(exc).
+    assert "SECRET" not in all_logs
+    assert "internal/path" not in all_logs
