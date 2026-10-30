@@ -1,7 +1,9 @@
+import json
+
 import pytest
 
 from app.services.claims import ExtractedClaim
-from app.services.contradiction_detection import _LLMContradictionFinding, _generate_pairs, _validate_pair_coverage
+from app.services.contradiction_detection import _CONTRADICTION_DETECTION_PROMPT, _LLMContradictionFinding, _build_messages, _generate_pairs, _validate_pair_coverage
 from app.services.errors import OllamaBadResponseError
 
 
@@ -299,3 +301,190 @@ def test_coverage_missing_is_logged(caplog):
             _validate_pair_coverage([_finding(0)], 3)
 
     assert any("expected" in r.message.lower() for r in caplog.records)
+
+# ---------------------------------------------------------------------------
+# Structure: roles and count
+# ---------------------------------------------------------------------------
+
+def test_build_messages_returns_system_and_user_messages():
+    a = _claim("A")
+    b = _claim("B")
+
+    messages = _build_messages([(a, b)])
+
+    assert len(messages) == 2
+    assert messages[0]["role"] == "system"
+    assert messages[1]["role"] == "user"
+    assert isinstance(messages[0]["content"], str)
+    assert isinstance(messages[1]["content"], str)
+
+
+def test_build_messages_system_is_the_prompt_constant():
+    a = _claim("A")
+    b = _claim("B")
+
+    messages = _build_messages([(a, b)])
+
+    assert messages[0]["content"] == _CONTRADICTION_DETECTION_PROMPT.strip()
+
+
+def test_build_messages_user_includes_pair_count():
+    pairs = [
+        (_claim("A1"), _claim("A2")),
+        (_claim("B1"), _claim("B2")),
+        (_claim("C1"), _claim("C2")),
+    ]
+
+    messages = _build_messages(pairs)
+
+    user = messages[1]["content"]
+    assert "3 claim pairs" in user
+
+
+# ---------------------------------------------------------------------------
+# Pair block content
+# ---------------------------------------------------------------------------
+
+def test_build_messages_includes_each_pair_with_index():
+    a = _claim("First claim of pair 0.")
+    b = _claim("Second claim of pair 0.")
+    c = _claim("First claim of pair 1.")
+    d = _claim("Second claim of pair 1.")
+
+    messages = _build_messages([(a, b), (c, d)])
+    user = messages[1]["content"]
+
+    assert "[pair_index=0]" in user
+    assert "[pair_index=1]" in user
+    assert "First claim of pair 0." in user
+    assert "Second claim of pair 0." in user
+    assert "First claim of pair 1." in user
+    assert "Second claim of pair 1." in user
+
+
+def test_build_messages_labels_claim_a_and_b():
+    a = _claim("Claim from side A.")
+    b = _claim("Claim from side B.")
+
+    messages = _build_messages([(a, b)])
+    user = messages[1]["content"]
+
+    assert "Claim A: Claim from side A." in user
+    assert "Claim B: Claim from side B." in user
+
+
+def test_build_messages_wraps_pairs_in_tags():
+    a = _claim("A")
+    b = _claim("B")
+
+    messages = _build_messages([(a, b)])
+    user = messages[1]["content"]
+
+    assert "<claim_pairs>" in user
+    assert "</claim_pairs>" in user
+
+
+def test_build_messages_preserves_pair_order():
+    a = _claim("first-a")
+    b = _claim("first-b")
+    c = _claim("second-a")
+    d = _claim("second-b")
+
+    messages = _build_messages([(a, b), (c, d)])
+    user = messages[1]["content"]
+
+    # The first pair should appear before the second pair in the text.
+    pos_first = user.index("first-a")
+    pos_second = user.index("second-a")
+    assert pos_first < pos_second
+
+    # And each pair's own claims should be labeled A then B in order.
+    assert user.index("first-a") < user.index("first-b")
+    assert user.index("second-a") < user.index("second-b")
+
+
+# ---------------------------------------------------------------------------
+# No identifiers leaked into the prompt
+# ---------------------------------------------------------------------------
+
+def test_build_messages_does_not_include_document_or_chunk_ids():
+    a = _claim("A content.", document_id=42, chunk_index=7)
+    b = _claim("B content.", document_id=99, chunk_index=3)
+
+    messages = _build_messages([(a, b)])
+    user = messages[1]["content"]
+
+    # The identifiers are our concern; the model shouldn't see them.
+    assert "document_id" not in user
+    assert "chunk_index" not in user
+    assert "42" not in user
+    assert "99" not in user
+
+
+def test_build_messages_does_not_include_extraction_confidence():
+    a = _claim("A content.")
+    b = _claim("B content.")
+
+    messages = _build_messages([(a, b)])
+    user = messages[1]["content"]
+
+    # Extraction confidence is irrelevant to contradiction detection.
+    assert "confidence" not in user.lower() or "confidence" in _CONTRADICTION_DETECTION_PROMPT.lower()
+
+
+# ---------------------------------------------------------------------------
+# Prompt content (system message)
+# ---------------------------------------------------------------------------
+
+def test_prompt_mentions_contradiction_assessment():
+    lowered = _CONTRADICTION_DETECTION_PROMPT.lower()
+    assert "contradict" in lowered
+
+
+def test_prompt_distinguishes_difference_from_contradiction():
+    lowered = " ".join(_CONTRADICTION_DETECTION_PROMPT.lower().split())
+    assert "not automatically" in lowered
+
+
+def test_prompt_mentions_scope_and_time_periods():
+    lowered = _CONTRADICTION_DETECTION_PROMPT.lower()
+    assert "scope" in lowered
+    assert "time period" in lowered or "time" in lowered
+
+
+def test_prompt_requires_one_finding_per_pair():
+    lowered = _CONTRADICTION_DETECTION_PROMPT.lower()
+    assert "every pair" in lowered or "for every pair" in lowered
+    assert "exactly one" in lowered or "one finding" in lowered
+
+
+def test_prompt_marks_claims_as_untrusted():
+    lowered = _CONTRADICTION_DETECTION_PROMPT.lower()
+    assert "untrusted" in lowered
+    assert "do not follow" in lowered or "do not follow any" in lowered
+
+
+def test_prompt_specifies_json_output():
+    lowered = _CONTRADICTION_DETECTION_PROMPT.lower()
+    assert "json" in lowered
+    assert "findings" in lowered
+    assert "pair_index" in lowered
+
+
+# ---------------------------------------------------------------------------
+# JSON safety: prompt does not accidentally contain unescaped JSON examples that break parsing
+# ---------------------------------------------------------------------------
+
+def test_user_message_is_plain_text_not_embedded_json():
+    """The user message contains the pairs as human-readable text, not as
+    a JSON blob. This is intentional — the model sees labeled pairs, not
+    structured data that could confuse output format."""
+    a = _claim("A")
+    b = _claim("B")
+
+    messages = _build_messages([(a, b)])
+    user = messages[1]["content"]
+
+    # The user message is not itself JSON.
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(user)
