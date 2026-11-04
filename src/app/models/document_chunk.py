@@ -1,17 +1,22 @@
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    String,
     Text,
     UniqueConstraint,
     func,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.database import Base
+
+if TYPE_CHECKING:
+    from app.models.claim import Claim
 
 
 class DocumentChunk(Base):
@@ -41,10 +46,22 @@ class DocumentChunk(Base):
         nullable=True,
     )
 
+    extracted_claims_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        index=True,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
         nullable=False,
+    )
+
+    claims: Mapped[list["Claim"]] = relationship(
+        back_populates="chunk",
+        cascade="all, delete-orphan",
+        order_by="Claim.id",
     )
 
     def __repr__(self) -> str:
