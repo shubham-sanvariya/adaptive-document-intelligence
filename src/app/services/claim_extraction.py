@@ -83,13 +83,23 @@ def extract_claims(
     text: str,
     document_id: int,
     chunk_index: int,
+    *,
+    model: str | None = None,
 ) -> list[ExtractedClaim]:
+    """Extract structured claims from `text`, tagged with source identifiers.
+
+    ``model`` defaults to ``settings.GENERATION_MODEL``. Pass an explicit
+    value to ensure the model recorded on persisted Claim rows matches
+    the model that actually produced them.
+    """
     if not text.strip():
         raise ValueError("text must not be empty or whitespace-only")
 
+    resolved_model = model or settings.GENERATION_MODEL
+
     url = f"{settings.OLLAMA_BASE_URL}/api/chat"
     payload = {
-        "model": settings.GENERATION_MODEL,
+        "model": resolved_model,
         "messages": _build_messages(text),
         "stream": False,
     }
@@ -98,7 +108,9 @@ def extract_claims(
         response = httpx.post(url, json=payload, timeout=REQUEST_TIMEOUT_SECONDS)
         response.raise_for_status()
     except httpx.HTTPError as exc:
-        logger.warning("Claim extraction transport failure: %s", exc)
+        logger.warning(
+            "Claim extraction transport failure: %s", type(exc).__name__
+        )
         raise OllamaUnavailableError(
             "Could not reach the claim extraction service"
         ) from exc
@@ -106,21 +118,23 @@ def extract_claims(
     try:
         data = response.json()
     except ValueError as exc:
-        logger.warning("Claim extraction non-JSON envelope: %s", exc)
+        logger.warning(
+            "Claim extraction non-JSON envelope: %s", type(exc).__name__
+        )
         raise OllamaBadResponseError(
             "Claim extraction service returned an invalid response"
         ) from exc
 
     try:
         content = data["message"]["content"]
-    except (KeyError, TypeError) as exc:
+    except (KeyError, TypeError):
         logger.warning("Claim extraction unexpected envelope shape")
         raise OllamaBadResponseError(
             "Claim extraction service returned an invalid response"
-        ) from exc
+        ) from None
 
     if not isinstance(content, str):
-        logger.warning("Claim extraction non-string content: %r", type(content))
+        logger.warning("Claim extraction non-string content")
         raise OllamaBadResponseError(
             "Claim extraction service returned an invalid response"
         )
@@ -128,30 +142,25 @@ def extract_claims(
     raw_json = _strip_code_fence(content)
     try:
         parsed = json.loads(raw_json)
-    except json.JSONDecodeError as exc:
-        # Log the raw content server-side; the error message stays clean.
+    except json.JSONDecodeError:
         logger.warning(
-            "Claim extraction returned non-JSON content. "
-            "error=%s raw_content=%r", exc.msg, content,
+            "Claim extraction returned non-JSON content"
         )
         raise OllamaBadResponseError(
             "Claim extraction service returned an invalid response"
-        ) from exc
+        ) from None
 
-    # Strict validation of the LLM's response shape.
     try:
         validated = _LLMClaimResponse.model_validate(parsed)
     except ValidationError as exc:
-        # Log validation details server-side; client-facing message stays generic.
         logger.warning(
-            "Claim extraction response failed schema validation. errors=%s",
-            exc.errors(),
+            "Claim extraction response failed schema validation (%d errors)",
+            exc.error_count(),
         )
         raise OllamaBadResponseError(
             "Claim extraction service returned an invalid response"
-        ) from exc
+        ) from None
 
-    # Build ExtractedClaim objects, attaching caller-supplied identifiers.
     claims: list[ExtractedClaim] = []
     for item in validated.claims:
         try:
@@ -163,16 +172,10 @@ def extract_claims(
                     confidence=item.confidence,
                 )
             )
-        except ValidationError as exc:
-            # Shouldn't happen — _LLMClaim enforces the same field rules —
-            # but defense-in-depth: if ExtractedClaim gains constraints
-            # that _LLMClaim lacks, catch here.
-            logger.warning(
-                "ExtractedClaim rejected an already-validated item. errors=%s",
-                exc.errors(),
-            )
+        except ValidationError:
+            logger.warning("ExtractedClaim rejected an already-validated item")
             raise OllamaBadResponseError(
                 "Claim extraction service returned an invalid response"
-            ) from exc
+            ) from None
 
     return claims
