@@ -76,3 +76,8 @@ class DocumentResponse(BaseModel):
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+class DocumentClaimIngestionResponse(BaseModel):
+    document_id: int
+    chunks_processed: int
+    claims_extracted: int

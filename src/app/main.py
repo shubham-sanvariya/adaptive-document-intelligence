@@ -4,12 +4,15 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 from app.db.database import get_db
 from app.models.document import Document
-from app.schemas import AskRequest, AskResponse, AskSource, CitationValidationOut, DocumentCreate, DocumentResponse, InvalidCitationOut, SearchRequest, SearchResponse, SearchResult
+from app.schemas import AskRequest, AskResponse, AskSource, CitationValidationOut, DocumentClaimIngestionResponse, DocumentCreate, DocumentResponse, InvalidCitationOut, SearchRequest, SearchResponse, SearchResult
 from app.services.citations import validate_citations
+from app.services.claim_ingestion import EXTRACTION_PROMPT_VERSION
+from app.services.document_claim_ingestion import ingest_document_claims
 from app.services.document_ingestion import ingest_document_chunks
 from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 from app.services.generation import generate_answer
 from app.services.retrieval import search_similar_chunks
+from app.core.config import settings
 
 app = FastAPI()
 
@@ -176,3 +179,34 @@ def get_documents(
         .limit(limit)
     )
     return db.execute(stmt).scalars().all()
+
+@app.post(
+    "/documents/{document_id}/claims/extract",
+    response_model=DocumentClaimIngestionResponse,
+    status_code=status.HTTP_200_OK,
+)
+def extract_document_claims(
+    document_id: int,
+    db: Session = Depends(get_db),
+):
+    doc = db.get(Document, document_id)
+    if doc is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with id {document_id} not found",
+        )
+
+    chunks_processed, claims_extracted = ingest_document_claims(
+        db,
+        doc,
+        model=settings.GENERATION_MODEL,
+        prompt_version=EXTRACTION_PROMPT_VERSION,
+    )
+
+    db.commit()
+
+    return DocumentClaimIngestionResponse(
+        document_id=doc.id,
+        chunks_processed=chunks_processed,
+        claims_extracted=claims_extracted,
+    )
