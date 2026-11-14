@@ -196,14 +196,17 @@ def extract_document_claims(
             detail=f"Document with id {document_id} not found",
         )
 
-    chunks_processed, claims_extracted = ingest_document_claims(
-        db,
-        doc,
-        model=settings.GENERATION_MODEL,
-        prompt_version=EXTRACTION_PROMPT_VERSION,
-    )
-
-    db.commit()
+    try:
+        chunks_processed, claims_extracted = ingest_document_claims(
+            db,
+            doc,
+            model=settings.GENERATION_MODEL,
+            prompt_version=EXTRACTION_PROMPT_VERSION,
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return DocumentClaimIngestionResponse(
         document_id=doc.id,
