@@ -250,6 +250,7 @@ def _call_ollama(messages: list[dict[str, str]]) -> str:
 def detect_contradictions(
     claims: list[ExtractedClaim],
     *,
+    pairs: list[tuple[ExtractedClaim, ExtractedClaim]] | None = None,
     max_pairs: int = 50,
     min_confidence: float = 0.0,
 ) -> list[Contradiction]:
@@ -269,12 +270,21 @@ def detect_contradictions(
     if not (0.0 <= min_confidence <= 1.0):
         raise ValueError("min_confidence must be between 0.0 and 1.0")
 
-    if len(claims) < 2:
-        return []
-
-    pairs = _generate_pairs(claims, max_pairs=max_pairs)
-    if not pairs:
-        return []
+    if pairs is not None:
+        # Explicit pairs mode — validate and use them directly.
+        if max_pairs < 1:
+            raise ValueError(
+                f"{len(pairs)} explicit pairs exceeds max_pairs={max_pairs}"
+            )
+        if not pairs:
+            return []
+    else:
+        # Default mode — generate pairs from claims.
+        if len(claims) < 2:
+            return []
+        pairs = _generate_pairs(claims, max_pairs=max_pairs)
+        if not pairs:
+            return []
 
     messages = _build_messages(pairs)
     raw_content = _call_ollama(messages)

@@ -1121,3 +1121,161 @@ def test_error_message_is_generic_for_malformed_response():
     msg = str(excinfo.value).lower()
     assert "invalid response" in msg
     assert "garbage" not in msg
+
+# ---------------------------------------------------------------------------
+# Explicit pairs mode
+# ---------------------------------------------------------------------------
+
+
+def test_explicit_pairs_only_supplied_pairs_are_evaluated():
+    a = _claim("CLAIM_A_CONTENT", document_id=1)
+    b = _claim("CLAIM_B_CONTENT", document_id=1)
+    c = _claim("CLAIM_C_CONTENT", document_id=2)
+
+    supplied_pairs = [(a, c)]
+
+    response_json = json.dumps({"findings": [
+        {"pair_index": 0, "contradicts": True, "explanation": "x", "confidence": 0.9}
+    ]})
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=response_json,
+    ) as mock_call:
+        result = detect_contradictions([a, b, c], pairs=supplied_pairs)
+
+    mock_call.assert_called_once()
+    messages = mock_call.call_args[0][0]
+    user_content = messages[1]["content"]
+
+    # The supplied pair's claims are present.
+    assert "CLAIM_A_CONTENT" in user_content
+    assert "CLAIM_C_CONTENT" in user_content
+    # Claim b's content is NOT in the prompt (it wasn't in any pair).
+    assert "CLAIM_B_CONTENT" not in user_content
+
+    assert len(result) == 1
+    assert result[0].claim_a is a
+    assert result[0].claim_b is c
+
+
+def test_explicit_pairs_findings_map_to_correct_claims():
+    """Findings with pair_index=1 should map to supplied_pairs[1]."""
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=1)
+    c = _claim("C", document_id=2)
+
+    supplied_pairs = [(a, b), (a, c)]
+
+    # Finding for pair_index=1 → should map to (a, c).
+    response_json = json.dumps({"findings": [
+        {"pair_index": 0, "contradicts": False, "explanation": "no", "confidence": 0.9},
+        {"pair_index": 1, "contradicts": True, "explanation": "yes", "confidence": 0.9},
+    ]})
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=response_json,
+    ):
+        result = detect_contradictions([a, b, c], pairs=supplied_pairs)
+
+    assert len(result) == 1
+    assert result[0].claim_a is a
+    assert result[0].claim_b is c   # pair_index=1's claim
+
+
+def test_explicit_pairs_missing_finding_raises():
+    """If a supplied pair has no matching finding, coverage validation fails."""
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=1)
+
+    supplied_pairs = [(a, b)]
+
+    # Response has 0 findings — coverage mismatch.
+    response_json = json.dumps({"findings": []})
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=response_json,
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            detect_contradictions([a, b], pairs=supplied_pairs)
+
+
+def test_explicit_pairs_duplicate_finding_raises():
+    """Two findings for the same pair_index → coverage validation fails."""
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=1)
+    c = _claim("C", document_id=2)
+
+    supplied_pairs = [(a, b), (a, c)]
+
+    # Duplicate finding for pair_index=0, missing 1.
+    response_json = json.dumps({"findings": [
+        {"pair_index": 0, "contradicts": True, "explanation": "x", "confidence": 0.9},
+        {"pair_index": 0, "contradicts": False, "explanation": "y", "confidence": 0.9},
+    ]})
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=response_json,
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            detect_contradictions([a, b, c], pairs=supplied_pairs)
+
+
+def test_explicit_pairs_empty_list_returns_empty():
+    """Supplying pairs=[] skips Ollama and returns []."""
+    a = _claim("A", document_id=1)
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+    ) as mock_call:
+        result = detect_contradictions([a], pairs=[])
+
+    assert result == []
+    mock_call.assert_not_called()
+
+
+def test_explicit_pairs_exceed_max_pairs_raises():
+    """max_pairs applies as a safety cap in explicit-pairs mode."""
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=1)
+    c = _claim("C", document_id=2)
+
+    supplied_pairs = [(a, b), (a, c), (b, c)]
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+    ):
+        with pytest.raises(ValueError, match="exceeds max_pairs"):
+            detect_contradictions([a, b, c], pairs=supplied_pairs, max_pairs=2)
+
+
+# ---------------------------------------------------------------------------
+# Backward compatibility — claims-only mode unchanged
+# ---------------------------------------------------------------------------
+
+def test_default_mode_still_generates_pairs():
+    """Calling without pairs still generates all combinations."""
+    a = _claim("A", document_id=1)
+    b = _claim("B", document_id=1)
+    c = _claim("C", document_id=2)
+
+    # 3 claims → 3 pairs. Supplied response has 3 findings.
+    response_json = json.dumps({"findings": [
+        {"pair_index": 0, "contradicts": True, "explanation": "x", "confidence": 0.9},
+        {"pair_index": 1, "contradicts": False, "explanation": "y", "confidence": 0.9},
+        {"pair_index": 2, "contradicts": False, "explanation": "z", "confidence": 0.9},
+    ]})
+
+    with patch(
+        "app.services.contradiction_detection._call_ollama",
+        return_value=response_json,
+    ):
+        result = detect_contradictions([a, b, c])   # no pairs kwarg
+
+    assert len(result) == 1
+    # The contradiction came from pair_index=0 = (a, b) per combinations order.
+    assert result[0].claim_a is a
+    assert result[0].claim_b is b
