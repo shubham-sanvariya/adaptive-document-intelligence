@@ -1,7 +1,6 @@
 from itertools import combinations
 import json
 import logging
-from venv import logger
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -272,7 +271,7 @@ def detect_contradictions(
 
     if pairs is not None:
         # Explicit pairs mode — validate and use them directly.
-        if max_pairs < 1:
+        if len(pairs) > max_pairs:
             raise ValueError(
                 f"{len(pairs)} explicit pairs exceeds max_pairs={max_pairs}"
             )
