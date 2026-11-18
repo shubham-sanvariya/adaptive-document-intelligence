@@ -4,9 +4,10 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 from app.db.database import get_db
 from app.models.document import Document
-from app.schemas import AskRequest, AskResponse, AskSource, CitationValidationOut, DocumentClaimIngestionResponse, DocumentCreate, DocumentResponse, InvalidCitationOut, SearchRequest, SearchResponse, SearchResult
+from app.schemas import AskRequest, AskResponse, AskSource, CitationValidationOut, ContradictionClaimOut, ContradictionDetectRequest, ContradictionDetectResponse, ContradictionOut, DocumentClaimIngestionResponse, DocumentCreate, DocumentResponse, InvalidCitationOut, SearchRequest, SearchResponse, SearchResult
 from app.services.citations import validate_citations
 from app.services.claim_ingestion import EXTRACTION_PROMPT_VERSION
+from app.services.contradiction_service import find_contradictions
 from app.services.document_claim_ingestion import ingest_document_claims
 from app.services.document_ingestion import ingest_document_chunks
 from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
@@ -212,4 +213,58 @@ def extract_document_claims(
         document_id=doc.id,
         chunks_processed=chunks_processed,
         claims_extracted=claims_extracted,
+    )
+
+@app.post(
+    "/documents/contradictions/detect",
+    response_model=ContradictionDetectResponse,
+    status_code=status.HTTP_200_OK,
+)
+def detect_document_contradictions(
+    body: ContradictionDetectRequest,
+    db: Session = Depends(get_db),
+):
+    # If a specific document is requested, verify it exists.
+    if body.document_id is not None:
+        if db.get(Document, body.document_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Document with id {body.document_id} not found",
+            )
+
+    try:
+        contradictions = find_contradictions(
+            db,
+            document_id=body.document_id,
+            include_same_document=body.include_same_document,
+            max_pairs=body.max_pairs,
+            min_confidence=body.min_confidence,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+
+    return ContradictionDetectResponse(
+        detected=bool(contradictions),
+        contradictions=[
+            ContradictionOut(
+                claim_a=ContradictionClaimOut(
+                    claim_text=c.claim_a.claim_text,
+                    document_id=c.claim_a.document_id,
+                    chunk_index=c.claim_a.chunk_index,
+                    confidence=c.claim_a.confidence,
+                ),
+                claim_b=ContradictionClaimOut(
+                    claim_text=c.claim_b.claim_text,
+                    document_id=c.claim_b.document_id,
+                    chunk_index=c.claim_b.chunk_index,
+                    confidence=c.claim_b.confidence,
+                ),
+                explanation=c.explanation,
+                confidence=c.confidence,
+            )
+            for c in contradictions
+        ],
     )

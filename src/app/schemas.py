@@ -81,3 +81,32 @@ class DocumentClaimIngestionResponse(BaseModel):
     document_id: int
     chunks_processed: int
     claims_extracted: int
+
+class ContradictionDetectRequest(BaseModel):
+    document_id: int | None = None
+    include_same_document: bool = False
+    max_pairs: int = Field(default=50, ge=1, le=200)
+    min_confidence: float = Field(default=0.7, ge=0.0, le=1.0)
+
+class ContradictionSourceRef(BaseModel):
+    document_id: int
+    chunk_index: int
+
+
+class ContradictionClaimOut(BaseModel):
+    claim_text: str
+    document_id: int
+    chunk_index: int
+    confidence: float | None
+
+
+class ContradictionOut(BaseModel):
+    claim_a: ContradictionClaimOut
+    claim_b: ContradictionClaimOut
+    explanation: str
+    confidence: float
+
+
+class ContradictionDetectResponse(BaseModel):
+    detected: bool
+    contradictions: list[ContradictionOut]
