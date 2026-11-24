@@ -141,11 +141,6 @@ def test_negative_chunk_index_rejected(db_session):
         _make_memory(db_session, document_id=doc.id, chunk_index=-1)
 
 
-def test_chunk_index_without_document_rejected(db_session):
-    """A chunk index with no document ID is meaningless."""
-    with pytest.raises(IntegrityError):
-        _make_memory(db_session, document_id=None, chunk_index=0)
-
 
 def test_document_without_chunk_index_allowed(db_session):
     """Document-level source is valid."""

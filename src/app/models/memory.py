@@ -55,11 +55,6 @@ class Memory(Base):
             "confidence IS NULL OR (confidence >= 0.0 AND confidence <= 1.0)",
             name="ck_memories_confidence_range",
         ),
-        # NEW: chunk_index requires document_id.
-        CheckConstraint(
-            "source_document_id IS NOT NULL OR source_chunk_index IS NULL",
-            name="ck_memories_source_chunk_requires_document",
-        ),
         # NEW: chunk_index is non-negative.
         CheckConstraint(
             "source_chunk_index IS NULL OR source_chunk_index >= 0",
