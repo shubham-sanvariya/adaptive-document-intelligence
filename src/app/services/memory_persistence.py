@@ -1,3 +1,4 @@
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.memory import Memory, MemoryType
@@ -52,3 +53,49 @@ def create_memory(
     db.flush()
 
     return memory
+
+def get_active_memories(
+    db: Session,
+    *,
+    user_id: int | None = None,
+    memory_type: MemoryType | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[Memory]:
+    """Retrieve active memories with optional filters and pagination.
+
+    ``user_id`` semantics:
+      - ``None`` filters to memories where ``user_id IS NULL`` (the
+        single-user/global scope).
+      - An integer filters to memories belonging to that user.
+    This intentionally does NOT mean "no filter" — memories from
+    different users must never mix.
+
+    Only ``active=True`` memories are returned. Ordering is deterministic:
+    newest ``created_at`` first, ties broken by highest ``id`` first.
+
+    Does not modify the database.
+    """
+    if limit < 1:
+        raise ValueError("limit must be >= 1")
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+
+    stmt = (
+        select(Memory)
+        .where(Memory.active.is_(True))
+        .order_by(Memory.created_at.desc(), Memory.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+
+    # user_id filter — None means NULL scope, not "no filter".
+    if user_id is None:
+        stmt = stmt.where(Memory.user_id.is_(None))
+    else:
+        stmt = stmt.where(Memory.user_id == user_id)
+
+    if memory_type is not None:
+        stmt = stmt.where(Memory.memory_type == memory_type)
+
+    return list(db.scalars(stmt).all())
