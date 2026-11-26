@@ -3,11 +3,13 @@ import logging
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.memory import MemoryType
+from app.models.memory import Memory, MemoryType
 from app.services.claims import ExtractedClaim
 from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
+from app.services.memory_persistence import create_memory
 
 logger = logging.getLogger(__name__)
 
@@ -270,3 +272,46 @@ def extract_memory_candidates(
         seen.add(cand.claim_index)
 
     return validated.memories
+
+
+def extract_memories_for_claims(
+    db: Session,
+    claims: list[ExtractedClaim],
+    *,
+    model: str | None = None,
+    user_id: int | None = None,
+) -> list[Memory]:
+    """Extract, validate, and persist memory candidates from claims.
+
+    The LLM selects which claims to remember and provides content,
+    memory_type, and confidence. The application — not the LLM —
+    attaches source identifiers (document_id, chunk_index from the
+    original ExtractedClaim) and ownership (user_id from this
+    function's argument).
+
+    Does NOT commit. The caller owns the transaction. If a
+    create_memory call fails after earlier ones succeeded, the caller
+    must roll back — all created memories will be undone together.
+
+    No supersession or duplicate detection is performed here. Those
+    are separate memory lifecycle concerns.
+    """
+    candidates = extract_memory_candidates(claims, model=model)
+    if not candidates:
+        return []
+
+    created: list[Memory] = []
+    for cand in candidates:
+        source_claim = claims[cand.claim_index]
+        memory = create_memory(
+            db,
+            content=cand.content,
+            memory_type=cand.memory_type,
+            confidence=cand.confidence,
+            source_document_id=source_claim.document_id,
+            source_chunk_index=source_claim.chunk_index,
+            user_id=user_id,
+        )
+        created.append(memory)
+
+    return created

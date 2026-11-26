@@ -5,10 +5,13 @@ import httpx
 import pytest
 from app.core.config import settings
 
-from app.models.memory import MemoryType
+from app.models.document import Document
+from app.models.memory import Memory, MemoryType
 from app.services.claims import ExtractedClaim
 from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 from app.services.memory_extraction import (
+    _LLMMemoryCandidate,
+    extract_memories_for_claims,
     extract_memory_candidates,
 )
 
@@ -16,6 +19,14 @@ from app.services.memory_extraction import (
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _make_document(db_session, title: str = "Doc") -> Document:
+    doc = Document(title=title, content="content")
+    db_session.add(doc)
+    db_session.commit()
+    db_session.refresh(doc)
+    return doc
 
 def _claim(text: str = "Fact.", document_id: int = 1, chunk_index: int = 0) -> ExtractedClaim:
     return ExtractedClaim(
@@ -440,3 +451,286 @@ def test_prompt_enforces_single_claim_per_memory():
     lowered = " ".join(_MEMORY_EXTRACTION_PROMPT.lower().split())
     assert "exactly one" in lowered
     assert "do not combine" in lowered
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _cand(claim_index: int, content: str = "Memory content.", memory_type=MemoryType.FACT, confidence: float | None = 0.9) -> _LLMMemoryCandidate:
+    return _LLMMemoryCandidate(
+        claim_index=claim_index,
+        memory_type=memory_type,
+        content=content,
+        confidence=confidence,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. One candidate → one memory
+# ---------------------------------------------------------------------------
+
+def test_one_candidate_one_memory(db_session):
+    doc = _make_document(db_session)
+
+    claim = ExtractedClaim(
+        claim_text="The project uses PostgreSQL.",
+        document_id=doc.id,
+        chunk_index=2,
+        confidence=0.9,
+    )
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0, "PostgreSQL is used.", confidence=0.9)],
+    ):
+        memories = extract_memories_for_claims(db_session, [claim])
+
+    assert len(memories) == 1
+    m = memories[0]
+    assert m.id is not None
+    assert m.content == "PostgreSQL is used."
+    assert m.memory_type == MemoryType.FACT
+    assert m.confidence == 0.9
+    assert m.active is True
+    assert m.superseded_by is None
+    assert m.source_document_id == doc.id
+
+# ---------------------------------------------------------------------------
+# 2. Multiple candidates → multiple memories
+# ---------------------------------------------------------------------------
+
+def test_multiple_candidates_multiple_memories(db_session):
+    doc_a = _make_document(db_session, title="A")
+    doc_b = _make_document(db_session, title="B")
+    doc_c = _make_document(db_session, title="C")
+
+    claims = [
+        ExtractedClaim(claim_text="A.", document_id=doc_a.id, chunk_index=0, confidence=0.9),
+        ExtractedClaim(claim_text="B.", document_id=doc_b.id, chunk_index=1, confidence=0.8),
+        ExtractedClaim(claim_text="C.", document_id=doc_c.id, chunk_index=2, confidence=0.7),
+    ]
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[
+            _cand(0, "Memory A."),
+            _cand(2, "Memory C."),
+        ],
+    ):
+        memories = extract_memories_for_claims(db_session, claims)
+
+    assert len(memories) == 2
+    assert [m.content for m in memories] == ["Memory A.", "Memory C."]
+# ---------------------------------------------------------------------------
+# 3. Correct source mapping
+# ---------------------------------------------------------------------------
+
+def test_source_mapping_correct(db_session):
+    doc_a = _make_document(db_session, title="A")
+    doc_b = _make_document(db_session, title="B")
+    doc_c = _make_document(db_session, title="C")
+
+    claims = [
+        ExtractedClaim(claim_text="A.", document_id=doc_a.id, chunk_index=0, confidence=0.9),
+        ExtractedClaim(claim_text="B.", document_id=doc_b.id, chunk_index=5, confidence=0.9),
+        ExtractedClaim(claim_text="C.", document_id=doc_c.id, chunk_index=3, confidence=0.9),
+    ]
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[
+            _cand(2, "Memory from C."),
+            _cand(0, "Memory from A."),
+        ],
+    ):
+        memories = extract_memories_for_claims(db_session, claims)
+
+    assert len(memories) == 2
+    assert memories[0].source_document_id == doc_c.id
+    assert memories[0].source_chunk_index == 3
+    assert memories[1].source_document_id == doc_a.id
+    assert memories[1].source_chunk_index == 0
+
+# ---------------------------------------------------------------------------
+# 4. Correct user ownership
+# ---------------------------------------------------------------------------
+
+def test_user_id_attached(db_session):
+    doc = _make_document(db_session)
+    claim = ExtractedClaim(claim_text="A.", document_id=doc.id, chunk_index=0, confidence=0.9)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0)],
+    ):
+        memories = extract_memories_for_claims(db_session, [claim], user_id=42)
+
+    assert len(memories) == 1
+    assert memories[0].user_id == 42
+
+
+def test_user_id_none_is_default(db_session):
+    doc = _make_document(db_session)
+    claim = ExtractedClaim(claim_text="A.", document_id=doc.id, chunk_index=0, confidence=0.9)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0)],
+    ):
+        memories = extract_memories_for_claims(db_session, [claim])
+
+    assert memories[0].user_id is None
+
+
+# ---------------------------------------------------------------------------
+# 5. Empty candidates → no memories
+# ---------------------------------------------------------------------------
+
+def test_empty_candidates_no_memories(db_session):
+    claim = ExtractedClaim(claim_text="Not worth remembering.", document_id=1, chunk_index=0, confidence=0.9)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[],
+    ):
+        memories = extract_memories_for_claims(db_session, [claim])
+
+    assert memories == []
+    # No rows inserted.
+    from sqlalchemy import select
+    assert list(db_session.scalars(select(Memory)).all()) == []
+
+
+def test_empty_claims_short_circuits(db_session):
+    """Empty claims → extract_memory_candidates returns []; nothing happens."""
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[],
+    ) as mock_extract:
+        memories = extract_memories_for_claims(db_session, [])
+
+    assert memories == []
+    mock_extract.assert_called_once_with([], model=None)
+
+
+# ---------------------------------------------------------------------------
+# 6. LLM failure → no memories created
+# ---------------------------------------------------------------------------
+
+def test_llm_failure_no_memories(db_session):
+    claim = ExtractedClaim(claim_text="A.", document_id=1, chunk_index=0, confidence=0.9)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        side_effect=OllamaUnavailableError("down"),
+    ):
+        with pytest.raises(OllamaUnavailableError):
+            extract_memories_for_claims(db_session, [claim])
+
+    # No memory rows created.
+    from sqlalchemy import select
+    assert list(db_session.scalars(select(Memory)).all()) == []
+
+
+def test_llm_bad_response_no_memories(db_session):
+    claim = ExtractedClaim(claim_text="A.", document_id=1, chunk_index=0, confidence=0.9)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        side_effect=OllamaBadResponseError("garbage"),
+    ):
+        with pytest.raises(OllamaBadResponseError):
+            extract_memories_for_claims(db_session, [claim])
+
+    from sqlalchemy import select
+    assert list(db_session.scalars(select(Memory)).all()) == []
+
+
+# ---------------------------------------------------------------------------
+# 7. DB failure during second memory → caller rolls back everything
+# ---------------------------------------------------------------------------
+
+def test_persistence_failure_allows_rollback(db_session):
+    doc_a = _make_document(db_session, title="A")
+    doc_b = _make_document(db_session, title="B")
+    doc_c = _make_document(db_session, title="C")
+
+    claims = [
+        ExtractedClaim(claim_text="A.", document_id=doc_a.id, chunk_index=0, confidence=0.9),
+        ExtractedClaim(claim_text="B.", document_id=doc_b.id, chunk_index=1, confidence=0.9),
+        ExtractedClaim(claim_text="C.", document_id=doc_c.id, chunk_index=2, confidence=0.9),
+    ]
+
+    call_count = {"n": 0}
+    real_create_memory = __import__(
+        "app.services.memory_extraction", fromlist=["create_memory"]
+    ).create_memory
+
+    def flaky_create_memory(*args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            raise RuntimeError("DB failure on second memory")
+        return real_create_memory(*args, **kwargs)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0), _cand(1), _cand(2)],
+    ), patch(
+        "app.services.memory_extraction.create_memory",
+        side_effect=flaky_create_memory,
+    ):
+        with pytest.raises(RuntimeError):
+            extract_memories_for_claims(db_session, claims)
+
+    db_session.rollback()
+
+    from sqlalchemy import select
+    assert list(db_session.scalars(select(Memory)).all()) == []
+
+# ---------------------------------------------------------------------------
+# 8. No commit inside the function
+# ---------------------------------------------------------------------------
+
+def test_does_not_commit(db_session):
+    doc_a = _make_document(db_session, title="A")
+    doc_b = _make_document(db_session, title="B")
+
+    claims = [
+        ExtractedClaim(claim_text="A.", document_id=doc_a.id, chunk_index=0, confidence=0.9),
+        ExtractedClaim(claim_text="B.", document_id=doc_b.id, chunk_index=1, confidence=0.9),
+    ]
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0), _cand(1)],
+    ):
+        memories = extract_memories_for_claims(db_session, claims)
+
+    assert len(memories) == 2
+    assert all(m.id is not None for m in memories)
+
+    db_session.rollback()
+
+    from sqlalchemy import select
+    assert list(db_session.scalars(select(Memory)).all()) == []
+
+
+def test_does_not_commit_verified_with_fresh_session(db_session, test_engine):
+    from sqlalchemy.orm import Session
+
+    doc = _make_document(db_session)
+    claim = ExtractedClaim(claim_text="A.", document_id=doc.id, chunk_index=0, confidence=0.9)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0)],
+    ):
+        memories = extract_memories_for_claims(db_session, [claim])
+
+    memory_id = memories[0].id
+
+    db_session.rollback()
+
+    with Session(bind=test_engine) as fresh:
+        assert fresh.get(Memory, memory_id) is None
