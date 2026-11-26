@@ -2,7 +2,7 @@ import pytest
 
 from app.models import Document
 from app.models.memory import Memory, MemoryType
-from app.services.memory_persistence import create_memory, get_active_memories
+from app.services.memory_persistence import create_memory, get_active_memories, supersede_memory
 
 
 # ---------------------------------------------------------------------------
@@ -540,3 +540,276 @@ def test_get_active_memories_does_not_commit_pending_changes(db_session):
         db_session.scalars(sa_select(Memory)).all()
     )
     assert remaining == []
+
+def _make_memory(
+    db_session,
+    *,
+    content: str = "Memory.",
+    user_id: int | None = None,
+) -> Memory:
+    return create_memory(
+        db_session,
+        content=content,
+        memory_type=MemoryType.FACT,
+        user_id=user_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Happy path
+# ---------------------------------------------------------------------------
+
+def test_supersede_happy_path(db_session):
+    old = _make_memory(db_session, content="Old.")
+    new = _make_memory(db_session, content="New.")
+
+    returned_old, returned_new = supersede_memory(
+        db_session,
+        old_memory_id=old.id,
+        new_memory_id=new.id,
+    )
+
+    assert returned_old is old
+    assert returned_new is new
+    assert old.active is False
+    assert old.superseded_by == new.id
+    assert new.active is True
+    assert new.superseded_by is None
+
+
+def test_supersede_preserves_chain(db_session):
+    """A → B → C: A continues to point to B, not C."""
+    a = _make_memory(db_session, content="A.")
+    b = _make_memory(db_session, content="B.")
+    c = _make_memory(db_session, content="C.")
+
+    supersede_memory(db_session, old_memory_id=a.id, new_memory_id=b.id)
+    supersede_memory(db_session, old_memory_id=b.id, new_memory_id=c.id)
+
+    db_session.refresh(a)
+    db_session.refresh(b)
+    db_session.refresh(c)
+
+    assert a.active is False
+    assert a.superseded_by == b.id  # points to B, not C
+    assert b.active is False
+    assert b.superseded_by == c.id
+    assert c.active is True
+    assert c.superseded_by is None
+
+
+# ---------------------------------------------------------------------------
+# Validation — nonexistent memories
+# ---------------------------------------------------------------------------
+
+def test_supersede_nonexistent_old_memory(db_session):
+    new = _make_memory(db_session)
+
+    with pytest.raises(ValueError, match="old memory 999999 not found"):
+        supersede_memory(db_session, old_memory_id=999999, new_memory_id=new.id)
+
+
+def test_supersede_nonexistent_new_memory(db_session):
+    old = _make_memory(db_session)
+
+    with pytest.raises(ValueError, match="new memory 999999 not found"):
+        supersede_memory(db_session, old_memory_id=old.id, new_memory_id=999999)
+
+
+# ---------------------------------------------------------------------------
+# Validation — identical IDs
+# ---------------------------------------------------------------------------
+
+def test_supersede_identical_ids(db_session):
+    m = _make_memory(db_session)
+
+    with pytest.raises(ValueError, match="must be different"):
+        supersede_memory(db_session, old_memory_id=m.id, new_memory_id=m.id)
+
+
+# ---------------------------------------------------------------------------
+# Validation — inactive memories
+# ---------------------------------------------------------------------------
+
+def test_supersede_old_already_inactive(db_session):
+    a = _make_memory(db_session, content="A.")
+    b = _make_memory(db_session, content="B.")
+    c = _make_memory(db_session, content="C.")
+
+    supersede_memory(db_session, old_memory_id=a.id, new_memory_id=b.id)
+
+    with pytest.raises(ValueError, match="already inactive"):
+        supersede_memory(db_session, old_memory_id=a.id, new_memory_id=c.id)
+
+
+def test_supersede_new_is_inactive(db_session):
+    a = _make_memory(db_session, content="A.")
+    b = _make_memory(db_session, content="B.")
+    c = _make_memory(db_session, content="C.")
+
+    # Make c inactive by superseding it with b... wait, that makes c the old.
+    # Let's supersede a with b, then a is inactive.
+    supersede_memory(db_session, old_memory_id=a.id, new_memory_id=b.id)
+    # Now a is inactive. Use a as the "new" target.
+    with pytest.raises(ValueError, match="is inactive"):
+        supersede_memory(db_session, old_memory_id=c.id, new_memory_id=a.id)
+
+
+# ---------------------------------------------------------------------------
+# Validation — cross-user
+# ---------------------------------------------------------------------------
+
+def test_supersede_cross_user_rejected(db_session):
+    old = _make_memory(db_session, content="User 5.", user_id=5)
+    new = _make_memory(db_session, content="User 7.", user_id=7)
+
+    with pytest.raises(ValueError, match="cross-user"):
+        supersede_memory(db_session, old_memory_id=old.id, new_memory_id=new.id)
+
+
+def test_supersede_same_user_allowed(db_session):
+    old = _make_memory(db_session, content="Old.", user_id=5)
+    new = _make_memory(db_session, content="New.", user_id=5)
+
+    supersede_memory(db_session, old_memory_id=old.id, new_memory_id=new.id)
+
+    assert old.active is False
+    assert old.superseded_by == new.id
+
+
+def test_supersede_null_user_allowed(db_session):
+    """NULL user scope can supersede within NULL scope."""
+    old = _make_memory(db_session, content="Old.", user_id=None)
+    new = _make_memory(db_session, content="New.", user_id=None)
+
+    supersede_memory(db_session, old_memory_id=old.id, new_memory_id=new.id)
+
+    assert old.active is False
+    assert old.superseded_by == new.id
+
+
+# ---------------------------------------------------------------------------
+# Validation — cycles
+# ---------------------------------------------------------------------------
+
+def test_supersede_direct_cycle_rejected(db_session):
+    """A → B; then attempting B → A is rejected (either by cycle check
+    or by the "old must be active" rule; both prevent it)."""
+    a = _make_memory(db_session, content="A.")
+    b = _make_memory(db_session, content="B.")
+
+    supersede_memory(db_session, old_memory_id=a.id, new_memory_id=b.id)
+
+    # Now B → A would create a cycle. But A is already inactive, so
+    # the "old must be active" rule fires first with a clear message.
+    # This test documents the behavior either way.
+    with pytest.raises(ValueError):
+        supersede_memory(db_session, old_memory_id=b.id, new_memory_id=a.id)
+
+
+def test_supersede_long_chain_no_cycle(db_session):
+    """A → B → C → D; no cycle, chain preserved."""
+    a = _make_memory(db_session, content="A.")
+    b = _make_memory(db_session, content="B.")
+    c = _make_memory(db_session, content="C.")
+    d = _make_memory(db_session, content="D.")
+
+    supersede_memory(db_session, old_memory_id=a.id, new_memory_id=b.id)
+    supersede_memory(db_session, old_memory_id=b.id, new_memory_id=c.id)
+    supersede_memory(db_session, old_memory_id=c.id, new_memory_id=d.id)
+
+    db_session.refresh(a)
+    db_session.refresh(b)
+    db_session.refresh(c)
+    db_session.refresh(d)
+
+    assert a.superseded_by == b.id
+    assert b.superseded_by == c.id
+    assert c.superseded_by == d.id
+    assert d.superseded_by is None
+
+
+# ---------------------------------------------------------------------------
+# Transaction behavior
+# ---------------------------------------------------------------------------
+
+def test_supersede_does_not_commit(db_session):
+    old = _make_memory(db_session, content="Old.")
+    new = _make_memory(db_session, content="New.")
+
+    supersede_memory(db_session, old_memory_id=old.id, new_memory_id=new.id)
+    old_id = old.id
+
+    db_session.rollback()
+
+    # Rollback undoes everything — including the memory inserts
+    # (they were created in the same transaction) and the supersession.
+    assert db_session.get(Memory, old_id) is None
+
+def test_would_create_cycle_detects_existing_corruption(db_session):
+    from sqlalchemy import text
+
+    a = _make_memory(db_session, content="A.")
+    b = _make_memory(db_session, content="B.")
+    c = _make_memory(db_session, content="C.")
+
+    supersede_memory(db_session, old_memory_id=a.id, new_memory_id=b.id)
+    supersede_memory(db_session, old_memory_id=b.id, new_memory_id=c.id)
+
+    # Corrupt the chain directly.
+    db_session.execute(
+        text("UPDATE memories SET superseded_by = :a WHERE id = :c"),
+        {"a": a.id, "c": c.id},
+    )
+    db_session.expire_all()   # ← force fresh reads
+
+    d = _make_memory(db_session, content="D.")
+
+    with pytest.raises(ValueError, match="cycle"):
+        supersede_memory(db_session, old_memory_id=d.id, new_memory_id=c.id)
+
+def test_would_create_cycle_max_hops_exceeded(db_session):
+    from app.services.memory_persistence import _would_create_cycle
+
+    memories = [_make_memory(db_session, content=f"M{i}.") for i in range(6)]
+
+    for i in range(5):
+        supersede_memory(
+            db_session,
+            old_memory_id=memories[i].id,
+            new_memory_id=memories[i + 1].id,
+        )
+
+    with pytest.raises(ValueError, match="max_hops"):
+        _would_create_cycle(
+            db_session,
+            old_memory_id=-1,
+            new_memory_id=memories[0].id,
+            max_hops=3,
+        )
+
+
+def test_supersede_does_not_commit_verified_with_fresh_session(
+    db_session, test_engine
+):
+    """Verify via a fresh session that a rolled-back supersession is gone
+    from the database, not just from the identity map."""
+    from sqlalchemy.orm import Session
+
+    old = _make_memory(db_session, content="Old.")
+    new = _make_memory(db_session, content="New.")
+    old_id = old.id
+    new_id = new.id
+
+    supersede_memory(db_session, old_memory_id=old.id, new_memory_id=new.id)
+
+    # The update was applied in-session.
+    assert old.active is False
+    assert old.superseded_by == new.id
+
+    db_session.rollback()
+
+    # Fresh session sees no rows — the inserts and update were rolled back.
+    with Session(bind=test_engine) as fresh:
+        assert fresh.get(Memory, old_id) is None
+        assert fresh.get(Memory, new_id) is None
