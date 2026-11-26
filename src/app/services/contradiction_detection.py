@@ -177,7 +177,11 @@ logger = logging.getLogger(__name__)
 REQUEST_TIMEOUT_SECONDS = 120
 
 
-def _call_ollama(messages: list[dict[str, str]]) -> str:
+def _call_ollama(
+    messages: list[dict[str, str]],
+    *,
+    model: str | None = None,
+) -> str:
     """POST `messages` to Ollama's /api/chat and return the response content.
 
     Returns only the assistant's text content — the caller is responsible
@@ -194,7 +198,7 @@ def _call_ollama(messages: list[dict[str, str]]) -> str:
     """
     url = f"{settings.OLLAMA_BASE_URL}/api/chat"
     payload = {
-        "model": settings.GENERATION_MODEL,
+        "model": model or settings.GENERATION_MODEL,
         "messages": messages,
         "stream": False,
         "format": "json",
