@@ -257,3 +257,80 @@ def test_source_document_navigation(db_session):
     assert reloaded.source_document is not None
     assert reloaded.source_document.id == doc.id
     assert reloaded.source_document.title == "Doc"
+
+def test_new_memory_has_null_embedding_columns(db_session):
+    """A freshly created memory has no embedding or embedding_model."""
+    m = _make_memory(db_session, content="Not yet embedded.")
+
+    assert m.embedding is None
+    assert m.embedding_model is None
+
+def test_memory_with_embedding_and_model(db_session):
+    """Setting both embedding and embedding_model together succeeds."""
+    m = _make_memory(db_session, content="Embedded memory.")
+
+    vec = [0.1] * 768
+    m.embedding = vec
+    m.embedding_model = "nomic-embed-text"
+    db_session.flush()
+
+    db_session.refresh(m)
+    embedding = m.embedding
+    assert embedding is not None
+    assert len(embedding) == 768
+    assert m.embedding_model == "nomic-embed-text"
+
+def test_embedding_only_without_model_rejected(db_session):
+    """Vector present but no model → constraint violation."""
+    m = _make_memory(db_session, content="Invalid state.")
+
+    m.embedding = [0.1] * 768
+    # embedding_model remains NULL
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+
+
+def test_model_only_without_embedding_rejected(db_session):
+    """Model recorded but no vector → constraint violation."""
+    m = _make_memory(db_session, content="Invalid state.")
+
+    m.embedding_model = "nomic-embed-text"
+    # embedding remains NULL
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+
+
+def test_both_embedding_and_model_null_allowed(db_session):
+    """The not-yet-embedded state (both NULL) is valid."""
+    m = _make_memory(db_session, content="Valid unembedded.")
+
+    # Both default to None.
+    db_session.flush()
+    db_session.refresh(m)
+    assert m.embedding is None
+    assert m.embedding_model is None
+
+
+def test_both_embedding_and_model_populated_allowed(db_session):
+    """The fully-embedded state (both populated) is valid."""
+    m = _make_memory(db_session, content="Valid embedded.")
+
+    m.embedding = [0.1] * 768
+    m.embedding_model = "nomic-embed-text"
+
+    db_session.flush()   # does not raise
+
+from sqlalchemy.exc import DataError   # add to imports
+
+
+def test_embedding_wrong_dimension_rejected(db_session):
+    """Vector(768) rejects vectors of other dimensions."""
+    m = _make_memory(db_session, content="Wrong dimension.")
+
+    m.embedding = [0.1] * 512   # 512 dims, not 768
+    m.embedding_model = "nomic-embed-text"
+
+    with pytest.raises(DataError):   # ← was IntegrityError
+        db_session.flush()

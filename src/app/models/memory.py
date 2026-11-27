@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING
-
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
@@ -11,6 +11,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    String,
     Text,
     func,
     text,
@@ -60,6 +61,11 @@ class Memory(Base):
             "source_chunk_index IS NULL OR source_chunk_index >= 0",
             name="ck_memories_source_chunk_index_nonnegative",
         ),
+        CheckConstraint(
+            "(embedding IS NULL AND embedding_model IS NULL) "
+            "OR (embedding IS NOT NULL AND embedding_model IS NOT NULL)",
+            name="ck_memories_embedding_consistency",
+        ),
         # NEW: composite index for active-memory retrieval.
         Index(
             "ix_memories_user_active_type",
@@ -96,6 +102,16 @@ class Memory(Base):
     )
 
     confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    embedding: Mapped[list[float] | None] = mapped_column(
+        Vector(768),
+        nullable=True,
+    )
+
+    embedding_model: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+    )
 
     active: Mapped[bool] = mapped_column(
         Boolean,
