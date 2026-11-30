@@ -122,3 +122,44 @@ def test_wrong_json_shape_raises_ollama_bad_response():
     ):
         with pytest.raises(OllamaBadResponseError, match="response shape"):
             generate_embedding("some text")
+
+def test_generate_embedding_uses_custom_model():
+    """Custom model is used in the request payload."""
+    fake_response = MagicMock(
+        spec=httpx.Response,
+        raise_for_status=MagicMock(return_value=None),
+        json=MagicMock(return_value={
+            "embeddings": [[0.1] * 768]
+        }),
+    )
+
+    with patch(
+        "app.services.embedding.httpx.post",
+        return_value=fake_response,
+    ) as mock_post:
+        generate_embedding("text", model="custom-model")
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["json"]["model"] == "custom-model"
+
+
+def test_generate_embedding_defaults_to_settings_model():
+    """Without a model argument, settings.EMBEDDING_MODEL is used."""
+    from app.core.config import settings
+
+    fake_response = MagicMock(
+        spec=httpx.Response,
+        raise_for_status=MagicMock(return_value=None),
+        json=MagicMock(return_value={
+            "embeddings": [[0.1] * 768]
+        }),
+    )
+
+    with patch(
+        "app.services.embedding.httpx.post",
+        return_value=fake_response,
+    ) as mock_post:
+        generate_embedding("text")
+
+    _, kwargs = mock_post.call_args
+    assert kwargs["json"]["model"] == settings.EMBEDDING_MODEL
