@@ -734,3 +734,254 @@ def test_does_not_commit_verified_with_fresh_session(db_session, test_engine):
 
     with Session(bind=test_engine) as fresh:
         assert fresh.get(Memory, memory_id) is None
+
+# ===========================================================================
+# Integration with embedding
+# ===========================================================================
+
+def test_single_memory_gets_embedding(db_session):
+    """One extracted memory receives one embedding."""
+    doc = _make_document(db_session)
+    claim = ExtractedClaim(
+        claim_text="The project uses PostgreSQL.",
+        document_id=doc.id,
+        chunk_index=0,
+        confidence=0.9,
+    )
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0, "PostgreSQL is used.")],
+    ), patch(
+        "app.services.memory_embedding.generate_embedding",
+        return_value=[0.1] * 768,
+    ) as mock_embed:
+        memories = extract_memories_for_claims(db_session, [claim])
+
+    assert len(memories) == 1
+    m = memories[0]
+    assert m.embedding is not None
+    assert len(m.embedding) == 768
+    assert m.embedding_model is not None
+    mock_embed.assert_called_once()
+
+
+def test_multiple_memories_all_get_embeddings(db_session):
+    """Every returned memory is embedded and has an embedding_model."""
+    doc = _make_document(db_session)
+    claims = [
+        ExtractedClaim(claim_text=f"C{i}.", document_id=doc.id, chunk_index=0, confidence=0.9)
+        for i in range(3)
+    ]
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0, "M0."), _cand(1, "M1."), _cand(2, "M2.")],
+    ), patch(
+        "app.services.memory_embedding.generate_embedding",
+        return_value=[0.1] * 768,
+    ) as mock_embed:
+        memories = extract_memories_for_claims(db_session, claims)
+
+    assert len(memories) == 3
+    assert mock_embed.call_count == 3
+    for m in memories:
+        # Every memory has an embedding and a model name.
+        assert m.embedding is not None
+        assert len(m.embedding) == 768
+        assert m.embedding_model is not None
+
+
+def test_custom_embedding_model_stored(db_session):
+    """embedding_model is passed to embed_memories and stored on the memory."""
+    doc = _make_document(db_session)
+    claim = ExtractedClaim(claim_text="C.", document_id=doc.id, chunk_index=0, confidence=0.9)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0, "M.")],
+    ), patch(
+        "app.services.memory_embedding.generate_embedding",
+        return_value=[0.1] * 768,
+    ) as mock_embed:
+        memories = extract_memories_for_claims(
+            db_session, [claim], embedding_model="custom-embed:v1"
+        )
+
+    assert memories[0].embedding_model == "custom-embed:v1"
+    assert mock_embed.call_args.kwargs["model"] == "custom-embed:v1"
+
+
+def test_generation_and_embedding_models_independent(db_session):
+    """The two model parameters are independently forwarded."""
+    doc = _make_document(db_session)
+    claim = ExtractedClaim(claim_text="C.", document_id=doc.id, chunk_index=0, confidence=0.9)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0, "M.")],
+    ) as mock_extract, patch(
+        "app.services.memory_embedding.generate_embedding",
+        return_value=[0.1] * 768,
+    ) as mock_embed:
+        memories = extract_memories_for_claims(
+            db_session,
+            [claim],
+            model="extraction-model:v1",
+            embedding_model="embed-model:v2",
+        )
+
+    # Extraction used the extraction model.
+    assert mock_extract.call_args.kwargs["model"] == "extraction-model:v1"
+    # Embedding used the embedding model.
+    assert mock_embed.call_args.kwargs["model"] == "embed-model:v2"
+    # The memory records the embedding model (not the extraction model).
+    assert memories[0].embedding_model == "embed-model:v2"
+
+
+def test_empty_candidates_produce_no_embedding_calls(db_session):
+    """If extraction returns [], embed_memories is never called."""
+    doc = _make_document(db_session)
+    claim = ExtractedClaim(claim_text="C.", document_id=doc.id, chunk_index=0, confidence=0.9)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[],
+    ), patch(
+        "app.services.memory_embedding.generate_embedding",
+    ) as mock_embed:
+        memories = extract_memories_for_claims(db_session, [claim])
+
+    assert memories == []
+    mock_embed.assert_not_called()
+
+
+def test_embedding_failure_propagates(db_session):
+    """If embedding raises, the exception propagates and the caller rolls back."""
+    from app.services.errors import OllamaUnavailableError
+
+    doc = _make_document(db_session)
+    claim = ExtractedClaim(claim_text="C.", document_id=doc.id, chunk_index=0, confidence=0.9)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0, "M.")],
+    ), patch(
+        "app.services.memory_embedding.generate_embedding",
+        side_effect=OllamaUnavailableError("down"),
+    ):
+        with pytest.raises(OllamaUnavailableError):
+            extract_memories_for_claims(db_session, [claim])
+
+    # Rollback the transaction (as a caller would).
+    db_session.rollback()
+
+    from sqlalchemy import select
+    assert list(db_session.scalars(select(Memory)).all()) == []
+
+
+def test_rollback_removes_memories_and_embeddings(db_session):
+    """After successful extraction + embedding, a caller rollback undoes both."""
+    doc = _make_document(db_session)
+    claim = ExtractedClaim(claim_text="C.", document_id=doc.id, chunk_index=0, confidence=0.9)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0, "M.")],
+    ), patch(
+        "app.services.memory_embedding.generate_embedding",
+        return_value=[0.1] * 768,
+    ):
+        memories = extract_memories_for_claims(db_session, [claim])
+
+    # Memory created and embedded in-session.
+    assert len(memories) == 1
+    assert memories[0].embedding is not None
+    memory_id = memories[0].id
+
+    db_session.rollback()
+
+    # Rollback wipes both the memory and its embedding.
+    from sqlalchemy import select
+    assert db_session.get(Memory, memory_id) is None
+    assert list(db_session.scalars(select(Memory)).all()) == []
+
+
+def test_no_commit_inside_service(db_session, test_engine):
+    """Verify no commit happened: a fresh session sees no rows after rollback."""
+    from sqlalchemy.orm import Session
+
+    doc = _make_document(db_session)
+    claim = ExtractedClaim(claim_text="C.", document_id=doc.id, chunk_index=0, confidence=0.9)
+
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[_cand(0, "M.")],
+    ), patch(
+        "app.services.memory_embedding.generate_embedding",
+        return_value=[0.1] * 768,
+    ):
+        memories = extract_memories_for_claims(db_session, [claim])
+
+    memory_id = memories[0].id
+
+    db_session.rollback()
+
+    # Fresh session — sees only committed data (nothing).
+    with Session(bind=test_engine) as fresh:
+        assert fresh.get(Memory, memory_id) is None
+
+
+def test_source_document_and_chunk_preserved(db_session):
+    """The source_document_id and source_chunk_index from the original
+    ExtractedClaim are preserved on the created Memory, regardless of
+    what the LLM produces.
+    """
+    # Create multiple documents so we can verify distinct source attribution.
+    doc_a = _make_document(db_session, title="Doc A")
+    doc_b = _make_document(db_session, title="Doc B")
+
+    claims = [
+        ExtractedClaim(
+            claim_text="Claim from doc A, chunk 0.",
+            document_id=doc_a.id,
+            chunk_index=0,
+            confidence=0.9,
+        ),
+        ExtractedClaim(
+            claim_text="Claim from doc B, chunk 5.",
+            document_id=doc_b.id,
+            chunk_index=5,
+            confidence=0.8,
+        ),
+    ]
+
+    # Candidates select claims 1 and 0 (out of order) to prove the
+    # claim_index → claim mapping is preserved correctly.
+    with patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[
+            _cand(1, "Memory from doc B."),   # claim_index=1 -> doc B
+            _cand(0, "Memory from doc A."),   # claim_index=0 -> doc A
+        ],
+    ), patch(
+        "app.services.memory_embedding.generate_embedding",
+        return_value=[0.1] * 768,
+    ):
+        memories = extract_memories_for_claims(db_session, claims)
+
+    assert len(memories) == 2
+
+    # Memory 0 came from claim_index=1 -> doc_b, chunk 5.
+    assert memories[0].source_document_id == doc_b.id
+    assert memories[0].source_chunk_index == 5
+    assert memories[0].content == "Memory from doc B."
+
+    # Memory 1 came from claim_index=0 -> doc_a, chunk 0.
+    assert memories[1].source_document_id == doc_a.id
+    assert memories[1].source_chunk_index == 0
+    assert memories[1].content == "Memory from doc A."
+
+    # Sanity: the source IDs are not fabricated by the LLM — they're
+    # the actual document IDs created above.
+    assert memories[0].source_document_id != memories[1].source_document_id

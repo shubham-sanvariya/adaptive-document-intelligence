@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.models.memory import Memory, MemoryType
 from app.services.claims import ExtractedClaim
 from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
+from app.services.memory_embedding import embed_memories
 from app.services.memory_persistence import create_memory
 
 logger = logging.getLogger(__name__)
@@ -279,22 +280,33 @@ def extract_memories_for_claims(
     claims: list[ExtractedClaim],
     *,
     model: str | None = None,
+    embedding_model: str | None = None,
     user_id: int | None = None,
 ) -> list[Memory]:
-    """Extract, validate, and persist memory candidates from claims.
+    """Extract, validate, persist, and embed memory candidates from claims.
 
-    The LLM selects which claims to remember and provides content,
-    memory_type, and confidence. The application — not the LLM —
-    attaches source identifiers (document_id, chunk_index from the
-    original ExtractedClaim) and ownership (user_id from this
-    function's argument).
+    Two separate model parameters:
+      - ``model``: the LLM used to extract memory candidates. Forwarded
+        to ``extract_memory_candidates``.
+      - ``embedding_model``: the embedding model used to vectorize
+        memories. Forwarded to ``embed_memories``.
+
+    The application — not the LLM — attaches source identifiers
+    (document_id, chunk_index from the original ExtractedClaim) and
+    ownership (user_id from this function's argument).
 
     Does NOT commit. The caller owns the transaction. If a
-    create_memory call fails after earlier ones succeeded, the caller
-    must roll back — all created memories will be undone together.
+    ``create_memory`` or embedding call fails after earlier ones
+    succeeded, the caller must roll back — all created memories and
+    their embeddings will be undone together.
 
-    No supersession or duplicate detection is performed here. Those
-    are separate memory lifecycle concerns.
+    No supersession or duplicate detection is performed here.
+
+    Raises:
+      - All exceptions from ``extract_memory_candidates``
+        (OllamaUnavailableError, OllamaBadResponseError).
+      - All exceptions from ``embed_memories`` (same classes, from
+        the embedding endpoint).
     """
     candidates = extract_memory_candidates(claims, model=model)
     if not candidates:
@@ -313,5 +325,10 @@ def extract_memories_for_claims(
             user_id=user_id,
         )
         created.append(memory)
+
+    # Embed all newly created memories in one call. If this fails, the
+    # caller rolls back and all memories (created + un-embedded) go with
+    # the transaction.
+    embed_memories(db, created, model=embedding_model)
 
     return created
