@@ -3,3 +3,5 @@
 
 __pycache__/
 *.py[cod]
+src/app/__pycache__/main.cpython-313.pyc
+src/app/__pycache__/schemas.cpython-313.pyc
