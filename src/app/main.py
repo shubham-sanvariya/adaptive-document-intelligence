@@ -4,12 +4,13 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 from app.db.database import get_db
 from app.models.document import Document
-from app.schemas import AskRequest, AskResponse, AskSource, CitationValidationOut, ContradictionClaimOut, ContradictionDetectRequest, ContradictionDetectResponse, ContradictionOut, DocumentClaimIngestionResponse, DocumentCreate, DocumentResponse, InvalidCitationOut, SearchRequest, SearchResponse, SearchResult
+from app.schemas import AskRequest, AskResponse, AskSource, CitationValidationOut, ContradictionClaimOut, ContradictionDetectRequest, ContradictionDetectResponse, ContradictionOut, DocumentClaimIngestionResponse, DocumentCreate, DocumentProcessingClaimsOut, DocumentProcessingContradictionsOut, DocumentProcessingMemoriesOut, DocumentProcessingResponse, DocumentResponse, InvalidCitationOut, SearchRequest, SearchResponse, SearchResult
 from app.services.citations import validate_citations
 from app.services.claim_ingestion import EXTRACTION_PROMPT_VERSION
 from app.services.contradiction_service import find_contradictions
 from app.services.document_claim_ingestion import ingest_document_claims
 from app.services.document_ingestion import ingest_document_chunks
+from app.services.document_processing import process_document
 from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 from app.services.generation import generate_answer
 from app.services.retrieval import search_similar_chunks
@@ -267,4 +268,48 @@ def detect_document_contradictions(
             )
             for c in contradictions
         ],
+    )
+
+
+
+@app.post(
+    "/documents/{document_id}/memories/extract",
+    response_model=DocumentProcessingResponse,
+    status_code=status.HTTP_200_OK,
+)
+def extract_document_memories(
+    document_id: int,
+    db: Session = Depends(get_db),
+):
+    doc = db.get(Document, document_id)
+    if doc is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document with id {document_id} not found",
+        )
+
+    try:
+        result = process_document(db, doc)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return DocumentProcessingResponse(
+        document_id=doc.id,
+        status="completed",
+        claims=DocumentProcessingClaimsOut(
+            chunks_processed=result.claims.chunks_processed,
+            claims_extracted=result.claims.claims_extracted,
+        ),
+        memories=DocumentProcessingMemoriesOut(
+            candidates_extracted=result.memories.candidates_extracted,
+            created=result.memories.created,
+            duplicates=result.memories.duplicates,
+            superseded=result.memories.superseded,
+        ),
+        contradictions=DocumentProcessingContradictionsOut(
+            detected=result.contradictions.detected,
+            count=result.contradictions.count,
+        ),
     )

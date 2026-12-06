@@ -65,8 +65,13 @@ def find_similar_memories(
         raise ValueError("limit must be a positive integer")
 
     if max_distance is not None:
-        if not math.isfinite(max_distance) or max_distance < 0:
-            raise ValueError("max_distance must be finite and non-negative")
+        if (
+            isinstance(max_distance, bool)
+            or not isinstance(max_distance, (int, float))   # ← must be (int, float), not int
+            or not math.isfinite(max_distance)
+            or max_distance < 0
+        ):
+            raise ValueError("max_distance must be a finite non-negative number")
 
     # Fetch one extra so the exclusion of `memory` itself doesn't shrink
     # the result below `limit` when the memory is in the top-K.

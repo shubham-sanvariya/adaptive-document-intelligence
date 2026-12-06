@@ -110,3 +110,28 @@ class ContradictionOut(BaseModel):
 class ContradictionDetectResponse(BaseModel):
     detected: bool
     contradictions: list[ContradictionOut]
+
+
+class DocumentProcessingClaimsOut(BaseModel):
+    chunks_processed: int
+    claims_extracted: int
+
+
+class DocumentProcessingMemoriesOut(BaseModel):
+    candidates_extracted: int
+    created: int
+    duplicates: int
+    superseded: int
+
+
+class DocumentProcessingContradictionsOut(BaseModel):
+    detected: bool
+    count: int
+
+
+class DocumentProcessingResponse(BaseModel):
+    document_id: int
+    status: str
+    claims: DocumentProcessingClaimsOut
+    memories: DocumentProcessingMemoriesOut
+    contradictions: DocumentProcessingContradictionsOut

@@ -3,9 +3,12 @@ from unittest.mock import patch
 # ---------------------------------------------------------------------------
 # Creation
 # ---------------------------------------------------------------------------
+import pytest
 from sqlalchemy import select
 
 from app.models import DocumentChunk
+from app.models.claim import Claim
+from app.models.memory import Memory
 from app.services.claims import ExtractedClaim
 from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 
@@ -469,3 +472,168 @@ def test_extract_claims_partial_failure_rolls_back(client, db_session):
         .all()
     )
     assert all(c.extracted_claims_hash is None for c in chunks)
+
+# ---------------------------------------------------------------------------
+# Memory extraction endpoint (full pipeline: claims + memories + consolidation)
+# ---------------------------------------------------------------------------
+
+def test_extract_memories_returns_structured_response(client):
+    """POST /documents/{id}/memories/extract returns the full processing summary."""
+    create_response = client.post(
+        "/documents",
+        json={"title": "Pipeline test", "content": "Some document text.", "source": "test"},
+    )
+    assert create_response.status_code == 201
+    doc_id = create_response.json()["id"]
+
+    with patch(
+        "app.services.document_processing.ingest_document_claims",
+        return_value=(1, 3),
+    ), patch(
+        "app.services.document_processing.retrieve_claims",
+        return_value=[],
+    ), patch(
+        "app.services.document_processing.extract_memories_for_claims",
+        return_value=[],
+    ):
+        response = client.post(f"/documents/{doc_id}/memories/extract")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["document_id"] == doc_id
+    assert body["status"] == "completed"
+    assert body["claims"]["chunks_processed"] == 1
+    assert body["claims"]["claims_extracted"] == 3
+    assert body["memories"]["candidates_extracted"] == 0
+    assert body["memories"]["created"] == 0
+    assert body["memories"]["duplicates"] == 0
+    assert body["memories"]["superseded"] == 0
+    assert body["contradictions"]["detected"] is False
+    assert body["contradictions"]["count"] == 0
+
+
+def test_extract_memories_with_results(client, db_session):
+    """Endpoint returns correct counts when memories are created and consolidated."""
+    from app.models.memory import Memory, MemoryType
+    from app.services.memory_consolidation_service import MemoryConsolidationResult
+
+    create_response = client.post(
+        "/documents",
+        json={"title": "Pipeline test", "content": "Some document text."},
+    )
+    doc_id = create_response.json()["id"]
+
+    m_dup = Memory(content="Dup.", memory_type=MemoryType.FACT, active=True)
+    m_update = Memory(content="Update.", memory_type=MemoryType.FACT, active=True)
+
+    with patch(
+        "app.services.document_processing.ingest_document_claims",
+        return_value=(1, 5),
+    ), patch(
+        "app.services.document_processing.retrieve_claims",
+        return_value=[],
+    ), patch(
+        "app.services.document_processing.extract_memories_for_claims",
+        return_value=[m_dup, m_update],
+    ), patch(
+        "app.services.document_processing.consolidate_memory",
+        side_effect=[
+            MemoryConsolidationResult(
+                memory=m_dup, duplicate=True, superseded_memory_ids=[],
+                has_contradictions=False, contradiction_count=0,
+            ),
+            MemoryConsolidationResult(
+                memory=m_update, duplicate=False, superseded_memory_ids=[42],
+                has_contradictions=False, contradiction_count=0,
+            ),
+        ],
+    ):
+        response = client.post(f"/documents/{doc_id}/memories/extract")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["memories"]["candidates_extracted"] == 2
+    assert body["memories"]["created"] == 2
+    assert body["memories"]["duplicates"] == 1
+    assert body["memories"]["superseded"] == 1
+
+
+def test_extract_memories_missing_document_returns_404(client):
+    response = client.post("/documents/999999/memories/extract")
+    assert response.status_code == 404
+
+
+def test_extract_memories_ollama_unavailable_returns_503(client):
+    create_response = client.post(
+        "/documents",
+        json={"title": "Test", "content": "Some content."},
+    )
+    doc_id = create_response.json()["id"]
+
+    from app.services.errors import OllamaUnavailableError
+
+    with patch(
+        "app.services.document_processing.ingest_document_claims",
+        side_effect=OllamaUnavailableError("down"),
+    ):
+        response = client.post(f"/documents/{doc_id}/memories/extract")
+
+    assert response.status_code == 503
+
+
+def test_extract_memories_unexpected_error_propagates_and_rolls_back(
+    client, db_session
+):
+    """An unexpected ValueError from an internal service:
+    - propagates out of the endpoint (via the re-raise in the except
+      block);
+    - triggers db.rollback() so no partial state survives.
+
+    In production, uvicorn catches the unhandled exception and returns
+    a 500 to the client. In TestClient (raise_server_exceptions=True),
+    the exception propagates so the test can assert rollback directly.
+    """
+
+    create_response = client.post(
+        "/documents",
+        json={"title": "Test", "content": "Some content."},
+    )
+    doc_id = create_response.json()["id"]
+
+    with patch(
+        "app.main.process_document",
+        side_effect=ValueError("processing failed"),
+    ):
+        with pytest.raises(ValueError, match="processing failed"):
+            client.post(f"/documents/{doc_id}/memories/extract")
+
+    # Rollback succeeded — no claims or memories from the failed pipeline.
+    assert list(db_session.scalars(select(Claim)).all()) == []
+    assert list(db_session.scalars(select(Memory)).all()) == []
+
+def test_extract_memories_rolls_back_on_failure(client, db_session):
+    """A failure during AI processing leaves no claims or memories."""
+
+    create_response = client.post(
+        "/documents",
+        json={"title": "Test", "content": "Some content."},
+    )
+    doc_id = create_response.json()["id"]
+
+    with patch(
+        "app.services.document_processing.ingest_document_claims",
+        return_value=(1, 3),   # claims "created" but only in-mock
+    ), patch(
+        "app.services.document_processing.retrieve_claims",
+        return_value=[],
+    ), patch(
+        "app.services.document_processing.extract_memories_for_claims",
+        side_effect=OllamaUnavailableError("down"),
+    ):
+        response = client.post(f"/documents/{doc_id}/memories/extract")
+
+    assert response.status_code == 503
+
+    # No claims or memories for this document (nothing was committed).
+    assert list(db_session.scalars(select(Claim)).all()) == []
+    assert list(db_session.scalars(select(Memory)).all()) == []
