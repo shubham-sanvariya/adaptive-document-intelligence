@@ -4,7 +4,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 from app.db.database import get_db
 from app.models.document import Document
-from app.schemas import AskRequest, AskResponse, AskSource, CitationValidationOut, ContradictionClaimOut, ContradictionDetectRequest, ContradictionDetectResponse, ContradictionOut, DocumentClaimIngestionResponse, DocumentCreate, DocumentProcessingClaimsOut, DocumentProcessingContradictionsOut, DocumentProcessingMemoriesOut, DocumentProcessingResponse, DocumentResponse, InvalidCitationOut, SearchRequest, SearchResponse, SearchResult
+from app.models.memory import MemoryType
+from app.schemas import AskRequest, AskResponse, AskSource, CitationValidationOut, ContradictionClaimOut, ContradictionDetectRequest, ContradictionDetectResponse, ContradictionOut, DocumentClaimIngestionResponse, DocumentCreate, DocumentProcessingClaimsOut, DocumentProcessingContradictionsOut, DocumentProcessingMemoriesOut, DocumentProcessingResponse, DocumentResponse, InvalidCitationOut, MemoryDetailOut, MemoryHistoryOut, MemoryListOut, MemoryOut, SearchRequest, SearchResponse, SearchResult
 from app.services.citations import validate_citations
 from app.services.claim_ingestion import EXTRACTION_PROMPT_VERSION
 from app.services.contradiction_service import find_contradictions
@@ -13,8 +14,13 @@ from app.services.document_ingestion import ingest_document_chunks
 from app.services.document_processing import process_document
 from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 from app.services.generation import generate_answer
+from app.services.memory_inspection import get_memory_by_id, get_memory_history
+from app.services.memory_persistence import get_active_memories
 from app.services.retrieval import search_similar_chunks
 from app.core.config import settings
+import logging
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI()
 
@@ -312,4 +318,106 @@ def extract_document_memories(
             detected=result.contradictions.detected,
             count=result.contradictions.count,
         ),
+    )
+
+@app.get("/memories", response_model=MemoryListOut, status_code=200)
+def list_memories(
+    user_id: int | None = None,
+    memory_type: MemoryType | None = None,
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    """List active memories.
+
+    Note: user_id is unauthenticated. Safe only in single-user mode.
+    Multi-user deployments MUST derive user_id from auth, not from
+    this query parameter.
+    """
+    memories = get_active_memories(
+        db, user_id=user_id, memory_type=memory_type, offset=skip, limit=limit
+    )
+    return MemoryListOut(
+        memories=[MemoryOut.model_validate(m) for m in memories],
+        skip=skip,
+        limit=limit,
+        returned=len(memories),
+    )
+
+
+@app.get(
+    "/memories/{memory_id}",
+    response_model=MemoryDetailOut,
+    status_code=200,
+)
+def get_memory(memory_id: int, db: Session = Depends(get_db)):
+    """Inspect a single memory with its full provenance.
+
+    Includes inactive (superseded) memories — unlike GET /memories,
+    which returns active only.
+
+    Response includes:
+      - Full memory fields (content, type, confidence, lifecycle).
+      - Nested source_document (id + title, or null if deleted).
+      - superseded_by_memory (slim reference, or null if active).
+      - supersedes (list of slim references, empty if never superseded
+        any memory).
+    """
+    memory = get_memory_by_id(db, memory_id)
+    if memory is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Memory with id {memory_id} not found",
+        )
+    return MemoryDetailOut.model_validate(memory)
+
+
+@app.get(
+    "/memories/{memory_id}/history",
+    response_model=MemoryHistoryOut,
+    status_code=200,
+)
+def get_memory_history_endpoint(memory_id: int, db: Session = Depends(get_db)):
+    """Inspect the supersession chain of a memory.
+
+    Returns the full chain ordered by created_at ascending, plus the
+    current (tip) memory and a truncated flag indicating whether the
+    walk hit max_depth.
+
+    For linear chains (A → B → C), returns the complete sequence.
+    For consolidation (one memory superseding multiple), returns all
+    predecessors + the given memory, ordered chronologically.
+    """
+    memory = get_memory_by_id(db, memory_id)
+    if memory is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Memory with id {memory_id} not found",
+        )
+
+    chain, truncated = get_memory_history(db, memory)
+
+    # Current = tip of the chain (no successor).
+    candidates = [m for m in chain if m.superseded_by is None]
+    if len(candidates) == 1:
+        current = candidates[0]
+    elif len(candidates) > 1:
+        current = max(candidates, key=lambda m: (m.created_at, m.id))
+        logger.warning(
+            "Memory history for memory %d has %d tips (expected 1)",
+            memory_id,
+            len(candidates),
+        )
+    else:
+        current = max(chain, key=lambda m: (m.created_at, m.id))
+        logger.warning(
+            "Memory history for memory %d has no tip (all superseded)",
+            memory_id,
+        )
+
+    return MemoryHistoryOut(
+        memory_id=memory.id,
+        chain=[MemoryOut.model_validate(m) for m in chain],
+        current=MemoryOut.model_validate(current),
+        truncated=truncated,
     )

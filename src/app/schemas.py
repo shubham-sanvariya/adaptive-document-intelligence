@@ -2,6 +2,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.models.memory import MemoryType
+
 class InvalidCitationOut(BaseModel):
     document_id: int
     chunk_index: int
@@ -135,3 +137,90 @@ class DocumentProcessingResponse(BaseModel):
     claims: DocumentProcessingClaimsOut
     memories: DocumentProcessingMemoriesOut
     contradictions: DocumentProcessingContradictionsOut
+
+# ---------------------------------------------------------------------------
+# List schemas
+# ---------------------------------------------------------------------------
+
+class MemoryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    content: str
+    memory_type: MemoryType
+    confidence: float | None
+    active: bool
+    superseded_by: int | None
+    source_document_id: int | None
+    source_chunk_index: int | None
+    user_id: int | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class MemoryListOut(BaseModel):
+    memories: list[MemoryOut]
+    skip: int
+    limit: int
+    returned: int
+
+
+# ---------------------------------------------------------------------------
+# Detail schemas (nested)
+# ---------------------------------------------------------------------------
+
+class MemorySourceDocumentOut(BaseModel):
+    """Slim reference to the source document (id + title only)."""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    title: str
+
+
+class MemoryReferenceOut(BaseModel):
+    """Slim reference to another memory (no further nesting).
+
+    Used for superseded_by_memory and the supersedes list so the detail
+    response doesn't recursively walk the whole graph.
+    """
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    content: str
+    memory_type: MemoryType
+    active: bool
+    created_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Detail schema (this is the one referenced in the endpoint)
+# ---------------------------------------------------------------------------
+
+class MemoryDetailOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    content: str
+    memory_type: MemoryType
+    confidence: float | None
+    active: bool
+    superseded_by: int | None
+    superseded_by_memory: MemoryReferenceOut | None
+    supersedes: list[MemoryReferenceOut]
+    source_document_id: int | None
+    source_chunk_index: int | None
+    source_document: MemorySourceDocumentOut | None
+    user_id: int | None
+    created_at: datetime
+    updated_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# History schema
+# ---------------------------------------------------------------------------
+
+class MemoryHistoryOut(BaseModel):
+    memory_id: int
+    chain: list[MemoryOut]
+    current: MemoryOut
+    truncated: bool
