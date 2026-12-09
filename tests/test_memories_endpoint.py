@@ -5,6 +5,7 @@ Endpoint tests for the memory inspection APIs:
   - GET /memories/{id}/history
 """
 
+
 import pytest
 
 from app.models import Document
@@ -369,3 +370,81 @@ def test_list_and_detail_agree(client, db_session):
                   "superseded_by", "source_document_id",
                   "source_chunk_index", "user_id", "created_at", "updated_at"]:
         assert listed[field] == detail_body[field], f"Mismatch in field {field}"
+
+# ===========================================================================
+# max_depth validation
+# ===========================================================================
+
+def test_get_memory_history_invalid_max_depth_rejected(db_session):
+    """max_depth must be a positive integer."""
+    m = _make_memory(db_session, content="Test.")
+
+    for bad in [0, -1, True, False, 1.5, "10"]:
+        with pytest.raises(ValueError, match="max_depth"):
+            get_memory_history(db_session, m, max_depth=bad)
+
+
+# ===========================================================================
+# Cycle handling
+# ===========================================================================
+
+def test_get_memory_history_detects_cycle(db_session, caplog):
+    """Create a real cycle (C → A) and verify the walk detects it."""
+    import logging
+
+    a = _make_memory(db_session, content="A.")
+    b = _make_memory(db_session, content="B.")
+    c = _make_memory(db_session, content="C.")
+
+    supersede_memory(db_session, old_memory_id=a.id, new_memory_id=b.id)
+    supersede_memory(db_session, old_memory_id=b.id, new_memory_id=c.id)
+    db_session.commit()
+
+    # Create a genuine cycle: C.superseded_by = A (was None).
+    # Now A → B → C → A → ...
+    c.superseded_by = a.id
+    db_session.flush()
+
+    # Query from B (in the cycle) to traverse it.
+    with caplog.at_level(logging.WARNING, logger="app.services.memory_inspection"):
+        chain, truncated = get_memory_history(db_session, b, max_depth=50)
+
+    assert truncated is True
+    assert any("cycle" in r.message.lower() for r in caplog.records)
+
+
+def test_select_current_memory_multiple_tips(db_session):
+    """Directly test the multiple-tips fallback in select_current_memory.
+
+    This state is unreachable through get_memory_history (the walk
+    builds a connected chain with at most one tip) but the selector
+    handles it defensively.
+    """
+    from app.services.memory_inspection import select_current_memory
+
+    m1 = _make_memory(db_session, content="M1.")
+    m2 = _make_memory(db_session, content="M2.")
+    # Both have superseded_by = None (freshly created).
+    chain = [m1, m2]
+
+    current, used_fallback = select_current_memory(chain)
+
+    assert used_fallback is True
+    assert current.id == m2.id   # later id wins
+
+
+def test_select_current_memory_zero_tips(db_session):
+    """Directly test the zero-tips fallback (cycle case)."""
+    from app.services.memory_inspection import select_current_memory
+
+    m1 = _make_memory(db_session, content="M1.")
+    m2 = _make_memory(db_session, content="M2.")
+    # Fabricate a chain where both have successors (cycle-like).
+    m1.superseded_by = m2.id
+    m2.superseded_by = m1.id
+    chain = [m1, m2]
+
+    current, used_fallback = select_current_memory(chain)
+
+    assert used_fallback is True
+    assert current.id == m2.id   # later id wins
