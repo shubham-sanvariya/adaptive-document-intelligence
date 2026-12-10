@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.memory import Memory
-from app.services.memory_retrieval import _search_by_vector
+from app.services.memory_retrieval import search_memories_by_vector
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +75,7 @@ def find_similar_memories(
 
     # Fetch one extra so the exclusion of `memory` itself doesn't shrink
     # the result below `limit` when the memory is in the top-K.
-    candidates = _search_by_vector(
+    candidates = search_memories_by_vector(
         db,
         memory.embedding,
         user_id=memory.user_id,

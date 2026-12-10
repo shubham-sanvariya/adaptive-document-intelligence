@@ -4,6 +4,7 @@ import pytest
 
 from app.models import Document, DocumentChunk
 from app.services.retrieval import search_similar_chunks
+from app.core.config import settings
 
 
 DIM = 768
@@ -135,7 +136,10 @@ def test_query_text_is_passed_to_generate_embedding(db_session):
     ) as mock_embed:
         search_similar_chunks(db_session, "how much vacation can I take?")
 
-    mock_embed.assert_called_once_with("how much vacation can I take?")
+    mock_embed.assert_called_once_with(
+        "how much vacation can I take?",
+        model=settings.EMBEDDING_MODEL,
+    )
 
 def test_search_returns_chunks_from_multiple_documents(db_session):
     # Two separate documents, each with one relevant chunk.

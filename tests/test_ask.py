@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 
 
+from app.core.config import settings
 from app.models import Document, DocumentChunk
 from app.services.errors import OllamaUnavailableError
 
@@ -328,7 +329,10 @@ def test_ask_strips_surrounding_whitespace(client, db_session):
     # The endpoint received the stripped question and echoed it back.
     assert body["question"] == "What is leave?"
     # And the stripped value reached the embedding service.
-    mock_embed.assert_called_once_with("What is leave?")
+    mock_embed.assert_called_once_with(
+        "What is leave?",
+        model=settings.EMBEDDING_MODEL,
+    )
 
 def test_ask_returns_503_when_embedding_service_unavailable(client):
     with patch(

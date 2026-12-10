@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 import pytest
+from app.core.config import settings
 
 from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 
@@ -161,7 +162,10 @@ def test_search_strips_surrounding_whitespace(client, db_session):
     # The endpoint received the stripped query and echoed it back.
     assert body["query"] == "What is content?"
     # And the stripped value reached the embedding service.
-    mock_embed.assert_called_once_with("What is content?")
+    mock_embed.assert_called_once_with(
+        "What is content?",
+        model=settings.EMBEDDING_MODEL,
+    )
 
 def test_search_returns_503_when_ollama_unavailable(client):
     with patch(
