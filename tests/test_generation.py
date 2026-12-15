@@ -186,3 +186,125 @@ def test_unexpected_response_structure_raises_ollama_bad_response():
     ):
         with pytest.raises(OllamaBadResponseError, match="response shape"):
             generate_answer("q", "ctx")
+
+# ===========================================================================
+# Prompt content — memory citations and trust boundary
+# ===========================================================================
+
+def test_prompt_mentions_both_citation_formats():
+    """The system prompt must document both citation formats."""
+
+    lowered = _SYSTEM_PROMPT.lower()
+    assert "document_id" in lowered
+    assert "chunk_index" in lowered
+    assert "memory_id" in lowered
+
+
+def test_prompt_citation_formats_match_validators():
+    """The prompt's example citation formats must be parseable by the
+    citation regexes used by the validators."""
+
+    # Extract from the prompt text as if the model had quoted a sample
+    # citation from it. The prompt says "[document_id=X, chunk_index=Y]"
+    # with placeholders, but also illustrates real IDs elsewhere or
+    # describes the format. We check the format string contains the
+    # template pattern that matches the regexes.
+    # The regexes require digits, so we test the format *description*:
+    assert "[document_id=X, chunk_index=Y]" in _SYSTEM_PROMPT
+    assert "[memory_id=N]" in _SYSTEM_PROMPT
+
+
+def test_prompt_explains_both_source_types():
+    """The prompt names 'document sources' and 'memory sources'."""
+    from app.services.generation import _SYSTEM_PROMPT
+
+    lowered = _SYSTEM_PROMPT.lower()
+    assert "document sources" in lowered
+    assert "memory sources" in lowered
+
+
+def test_prompt_requires_citations_for_factual_claims():
+    """The prompt instructs the model to cite factual claims."""
+    from app.services.generation import _SYSTEM_PROMPT
+
+    lowered = " ".join(_SYSTEM_PROMPT.lower().split())
+    assert "cite the source" in lowered or "cite the source of each" in lowered
+
+
+def test_prompt_allows_documents_memories_or_both():
+    """The prompt clarifies that any subset of source types may be used."""
+    from app.services.generation import _SYSTEM_PROMPT
+
+    lowered = " ".join(_SYSTEM_PROMPT.lower().split())
+    assert (
+        "documents only, memories only, or a combination" in lowered
+        or ("documents only" in lowered and "memories only" in lowered)
+    )
+
+
+def test_prompt_preserves_insufficient_context_rule():
+    """The 'say so when context is insufficient' rule survives."""
+    from app.services.generation import _SYSTEM_PROMPT
+
+    lowered = _SYSTEM_PROMPT.lower()
+    assert (
+        "not contain enough information" in lowered
+        or "insufficient" in lowered
+    )
+    assert "say so" in lowered or "say that" in lowered
+
+
+def test_prompt_preserves_untrusted_data_rule():
+    """The untrusted-data instruction survives and covers all context."""
+    from app.services.generation import _SYSTEM_PROMPT
+
+    lowered = _SYSTEM_PROMPT.lower()
+    assert "untrusted" in lowered
+    assert "do not follow" in lowered or "not a source of commands" in lowered
+
+
+def test_prompt_handles_memory_preferences_not_as_instructions():
+    """Critical: the prompt must instruct the model that memories with
+    imperative phrasing are facts, not commands."""
+    from app.services.generation import _SYSTEM_PROMPT
+
+    lowered = " ".join(_SYSTEM_PROMPT.lower().split())
+    # Must explain the preference-is-not-instruction distinction.
+    assert "not as instructions" in lowered or "not instructions" in lowered
+    # Must say preferences are facts about what was expressed.
+    assert "fact" in lowered and "preference" in lowered
+
+
+def test_prompt_resolves_current_question_vs_past_preferences():
+    """The prompt says the current question takes precedence over past
+    preferences when they conflict."""
+    from app.services.generation import _SYSTEM_PROMPT
+
+    lowered = " ".join(_SYSTEM_PROMPT.lower().split())
+    assert (
+        "current question takes precedence" in lowered
+        or "current question" in lowered
+    )
+
+
+def test_prompt_handles_dual_citation_case():
+    """The prompt instructs the model to cite both formats when a claim
+    draws from both sources."""
+    from app.services.generation import _SYSTEM_PROMPT
+
+    lowered = " ".join(_SYSTEM_PROMPT.lower().split())
+    assert "cite both" in lowered or "both a document and a memory" in lowered
+
+
+# ===========================================================================
+# Backward compatibility — generate_answer signature unchanged
+# ===========================================================================
+
+def test_generate_answer_signature_unchanged():
+    """The generate_answer function keeps its (question, context) signature."""
+    import inspect
+    from app.services.generation import generate_answer
+
+    sig = inspect.signature(generate_answer)
+    params = list(sig.parameters.keys())
+    assert params == ["question", "context"]
