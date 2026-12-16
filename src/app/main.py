@@ -5,18 +5,21 @@ from sqlalchemy import select
 from app.db.database import get_db
 from app.models.document import Document
 from app.models.memory import MemoryType
-from app.schemas import AskRequest, AskResponse, AskSource, CitationValidationOut, ContradictionClaimOut, ContradictionDetectRequest, ContradictionDetectResponse, ContradictionOut, DocumentClaimIngestionResponse, DocumentCreate, DocumentProcessingClaimsOut, DocumentProcessingContradictionsOut, DocumentProcessingMemoriesOut, DocumentProcessingResponse, DocumentResponse, InvalidCitationOut, MemoryDetailOut, MemoryHistoryOut, MemoryListOut, MemoryOut, SearchRequest, SearchResponse, SearchResult
-from app.services.citations import validate_citations
+from app.schemas import AskRequest, AskResponse, AskSource, CitationValidationOut, ContradictionClaimOut, ContradictionDetectRequest, ContradictionDetectResponse, ContradictionOut, DocumentClaimIngestionResponse, DocumentCreate, DocumentProcessingClaimsOut, DocumentProcessingContradictionsOut, DocumentProcessingMemoriesOut, DocumentProcessingResponse, DocumentResponse, InvalidCitationOut, InvalidMemoryCitationOut, MemoryCitationValidationOut, MemoryDetailOut, MemoryHistoryOut, MemoryListOut, MemoryOut, MemorySource, SearchRequest, SearchResponse, SearchResult
+from app.services.citations import validate_citations, validate_memory_citations
 from app.services.claim_ingestion import EXTRACTION_PROMPT_VERSION
+from app.services.context_builder import build_context
 from app.services.contradiction_service import find_contradictions
 from app.services.document_claim_ingestion import ingest_document_claims
 from app.services.document_ingestion import ingest_document_chunks
 from app.services.document_processing import process_document
+from app.services.embedding import generate_embedding
 from app.services.errors import OllamaBadResponseError, OllamaUnavailableError
 from app.services.generation import generate_answer
 from app.services.memory_inspection import get_memory_by_id, get_memory_history
 from app.services.memory_persistence import get_active_memories
-from app.services.retrieval import search_similar_chunks
+from app.services.memory_retrieval import search_memories_by_vector
+from app.services.retrieval import search_chunks_by_vector, search_similar_chunks
 from app.core.config import settings
 import logging
 
@@ -44,42 +47,79 @@ async def ollama_bad_response_handler(request: Request, exc: OllamaBadResponseEr
     response_model=AskResponse,
     status_code=status.HTTP_200_OK,
 )
-def ask(
-    payload: AskRequest,
-    db: Session = Depends(get_db),
-):
-    pairs = search_similar_chunks(db, payload.question, limit=payload.limit)
+def ask(body: AskRequest, db: Session = Depends(get_db)):
+    """Answer a question using retrieved documents and memories.
 
-    # Empty retrieval: no context, no model call.
-    if not pairs:
+    Pipeline:
+      1. Generate the question embedding ONCE.
+      2. Retrieve document chunks (search_chunks_by_vector).
+      3. Retrieve active memories (search_memories_by_vector).
+      4. Build unified context (build_context).
+      5. If both sources are empty, return an insufficient-info
+         response without calling the LLM.
+      6. Generate the answer (generate_answer).
+      7. Validate document citations (validate_citations).
+      8. Validate memory citations (validate_memory_citations).
+      9. Return the response with both source collections and both
+         validation reports.
+
+    MemorySource objects are populated from the retrieved Memory
+    records, not from the LLM's output — the memory_id and its
+    provenance are application-owned.
+    """
+    # 1. Generate the question embedding once.
+    query_vec = generate_embedding(body.question, model=settings.EMBEDDING_MODEL)
+
+    # 2. Retrieve document chunks.
+    chunk_pairs = search_chunks_by_vector(db, query_vec, limit=body.limit)
+    chunks = [chunk for chunk, _ in chunk_pairs]
+
+    # 3. Retrieve active memories.
+    memory_pairs = search_memories_by_vector(
+        db,
+        query_vec,
+        limit=body.limit,
+    )
+    memories = [memory for memory, _ in memory_pairs]
+
+    # 4. Build unified context.
+    context = build_context(chunks, memories)
+
+    # 5. Insufficient-information response when neither source returned.
+    if not context:
         return AskResponse(
-            question=payload.question,
+            question=body.question,
             answer=(
                 "I don't have enough indexed information to answer that question. "
-                "Please add relevant documents first."
+                "Please add relevant documents or process existing documents "
+                "for memories first."
             ),
             sources=[],
+            memories=[],
             citation_validation=CitationValidationOut(
+                has_citations=False,
+                all_valid=True,
+                invalid_citations=[],
+            ),
+            memory_citation_validation=MemoryCitationValidationOut(
                 has_citations=False,
                 all_valid=True,
                 invalid_citations=[],
             ),
         )
 
-    chunks = [chunk for chunk, _ in pairs]
+    # 6. Generate the answer.
+    answer = generate_answer(body.question, context)
 
-    context = "\n\n".join(
-        f"[document_id={chunk.document_id}, chunk_index={chunk.chunk_index}]\n"
-        f"{chunk.content}"
-        for chunk in chunks
-    )
+    # 7. Validate document citations.
+    document_report = validate_citations(answer, chunks)
 
-    answer = generate_answer(payload.question, context)
+    # 8. Validate memory citations.
+    memory_report = validate_memory_citations(answer, memories)
 
-    report = validate_citations(answer, chunks)
-
+    # 9. Build the response.
     return AskResponse(
-        question=payload.question,
+        question=body.question,
         answer=answer,
         sources=[
             AskSource(
@@ -90,15 +130,34 @@ def ask(
             )
             for chunk in chunks
         ],
+        memories=[
+            MemorySource(
+                memory_id=memory.id,
+                content=memory.content,
+                memory_type=memory.memory_type,
+                confidence=memory.confidence,
+                source_document_id=memory.source_document_id,
+                source_chunk_index=memory.source_chunk_index,
+            )
+            for memory in memories
+        ],
         citation_validation=CitationValidationOut(
-            has_citations=bool(report.valid or report.invalid),
-            all_valid=report.all_valid,
+            has_citations=bool(document_report.valid or document_report.invalid),
+            all_valid=document_report.all_valid,
             invalid_citations=[
                 InvalidCitationOut(
                     document_id=c.document_id,
                     chunk_index=c.chunk_index,
                 )
-                for c in report.invalid
+                for c in document_report.invalid
+            ],
+        ),
+        memory_citation_validation=MemoryCitationValidationOut(
+            has_citations=bool(memory_report.valid or memory_report.invalid),
+            all_valid=memory_report.all_valid,
+            invalid_citations=[
+                InvalidMemoryCitationOut(memory_id=c.memory_id)
+                for c in memory_report.invalid
             ],
         ),
     )

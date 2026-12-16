@@ -4,15 +4,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.memory import MemoryType
 
-class InvalidCitationOut(BaseModel):
-    document_id: int
-    chunk_index: int
-
-
-class CitationValidationOut(BaseModel):
-    has_citations: bool
-    all_valid: bool
-    invalid_citations: list[InvalidCitationOut]
 
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
@@ -37,32 +28,6 @@ class SearchResult(BaseModel):
 class SearchResponse(BaseModel):
     query: str
     results: list[SearchResult]
-
-class AskRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=2000)
-    limit: int = Field(default=5, ge=1, le=50)
-
-    @field_validator("question", mode="before")
-    @classmethod
-    def _strip_and_require_nonblank(cls, v):
-        # Only act on strings; let Pydantic handle type errors itself.
-        if isinstance(v, str):
-            v = v.strip()
-        return v
-
-
-class AskSource(BaseModel):
-    document_id: int
-    chunk_id: int
-    chunk_index: int
-    content: str
-
-
-class AskResponse(BaseModel):
-    question: str
-    answer: str
-    sources: list[AskSource]
-    citation_validation: CitationValidationOut
 
 class DocumentCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
@@ -224,3 +189,77 @@ class MemoryHistoryOut(BaseModel):
     chain: list[MemoryOut]
     current: MemoryOut
     truncated: bool
+
+
+# ---------------------------------------------------------------------------
+# Request
+# ---------------------------------------------------------------------------
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    limit: int = Field(default=5, ge=1, le=50)
+
+    @field_validator("question", mode="before")
+    @classmethod
+    def _strip_question(cls, v):
+        if isinstance(v, str):
+            v = v.strip()
+        return v
+
+
+# ---------------------------------------------------------------------------
+# Response — sources
+# ---------------------------------------------------------------------------
+
+class AskSource(BaseModel):
+    document_id: int
+    chunk_id: int
+    chunk_index: int
+    content: str
+
+
+class MemorySource(BaseModel):
+    memory_id: int
+    content: str
+    memory_type: MemoryType
+    confidence: float | None
+    source_document_id: int | None
+    source_chunk_index: int | None
+
+
+# ---------------------------------------------------------------------------
+# Response — citation validation
+# ---------------------------------------------------------------------------
+
+class InvalidCitationOut(BaseModel):
+    document_id: int
+    chunk_index: int
+
+
+class CitationValidationOut(BaseModel):
+    has_citations: bool
+    all_valid: bool
+    invalid_citations: list[InvalidCitationOut]
+
+
+class InvalidMemoryCitationOut(BaseModel):
+    memory_id: int
+
+
+class MemoryCitationValidationOut(BaseModel):
+    has_citations: bool
+    all_valid: bool
+    invalid_citations: list[InvalidMemoryCitationOut]
+
+
+# ---------------------------------------------------------------------------
+# Response — top-level
+# ---------------------------------------------------------------------------
+
+class AskResponse(BaseModel):
+    question: str
+    answer: str
+    sources: list[AskSource]
+    memories: list[MemorySource]
+    citation_validation: CitationValidationOut
+    memory_citation_validation: MemoryCitationValidationOut

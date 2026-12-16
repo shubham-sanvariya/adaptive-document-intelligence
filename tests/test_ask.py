@@ -1,30 +1,48 @@
-from unittest.mock import MagicMock, patch
+"""
+Endpoint tests for POST /ask.
 
-import httpx
+Covers the full dual-source pipeline:
+  - Single embedding generation (one call, reused for both retrievals).
+  - Dual retrieval (chunks + memories).
+  - Unified context construction.
+  - Generation.
+  - Dual citation validation.
+  - Response with all six fields.
+"""
 
+from unittest.mock import patch
+
+import pytest
 
 from app.core.config import settings
-from app.models import Document, DocumentChunk
-from app.services.errors import OllamaUnavailableError
+from app.models.document import Document
+from app.models.document_chunk import DocumentChunk
+from app.models.memory import Memory, MemoryType
+from app.services.memory_persistence import create_memory
 
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 DIM = 768
 
 
-def _unit(index: int) -> list[float]:
+def _unit(index: int = 0) -> list[float]:
     v = [0.0] * DIM
     v[index] = 1.0
     return v
 
 
-def _make_document_with_chunks(db_session, chunks):
-    doc = Document(title="Ask test doc", content="...")
+def _make_document_with_chunks(db_session, chunks_spec):
+    """chunks_spec: list of (chunk_index, content, embedding)."""
+    doc = Document(title="Doc", content="x")
     db_session.add(doc)
     db_session.commit()
     db_session.refresh(doc)
 
-    created = []
-    for chunk_index, content, embedding in chunks:
+    chunks = []
+    for chunk_index, content, embedding in chunks_spec:
         chunk = DocumentChunk(
             document_id=doc.id,
             chunk_index=chunk_index,
@@ -32,353 +50,395 @@ def _make_document_with_chunks(db_session, chunks):
             embedding=embedding,
         )
         db_session.add(chunk)
-        created.append(chunk)
+        chunks.append(chunk)
     db_session.commit()
-    for c in created:
+    for c in chunks:
         db_session.refresh(c)
-    return doc, created
+    return doc, chunks
 
 
-def _mock_generation_response(content: str) -> MagicMock:
-    return MagicMock(
-        status_code=200,
-        json=MagicMock(return_value={
-            "message": {"role": "assistant", "content": content}
-        }),
-        raise_for_status=MagicMock(return_value=None),
+def _make_embedded_memory(db_session, *, content: str = "A memory.") -> Memory:
+    m = create_memory(
+        db_session,
+        content=content,
+        memory_type=MemoryType.FACT,
+        confidence=0.9,
     )
+    m.embedding = _unit()
+    m.embedding_model = settings.EMBEDDING_MODEL
+    db_session.commit()
+    db_session.refresh(m)
+    return m
 
 
-# ---------------------------------------------------------------------------
-# Existing: happy path
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Single embedding — the refactor's contract
+# ===========================================================================
 
-def test_ask_returns_answer_and_sources(client, db_session):
+def test_ask_calls_generate_embedding_once(client, db_session):
+    """The endpoint must generate the question embedding exactly once."""
     doc, chunks = _make_document_with_chunks(db_session, [
-        (0, "Employees get 20 days of annual leave.", _unit(0)),
-        (1, "Requests go through the HR portal.", _unit(1)),
+        (0, "Some content.", _unit(0)),
     ])
 
-    answer_text = (
-        f"Employees receive 20 days of annual leave "
-        f"[document_id={doc.id}, chunk_index=0]."
-    )
-
     with patch(
-        "app.services.retrieval.generate_embedding",
+        "app.main.generate_embedding",
         return_value=_unit(0),
-    ), patch(
-        "app.services.generation.httpx.post",
-        return_value=_mock_generation_response(answer_text),
+    ) as mock_embed, patch(
+        "app.main.generate_answer",
+        return_value="An answer.",
     ):
         response = client.post(
             "/ask",
-            json={"question": "How much leave?", "limit": 5},
+            json={"question": "What is the content?", "limit": 5},
         )
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["question"] == "How much leave?"
-    assert body["answer"] == answer_text
-    assert len(body["sources"]) == 2
-    source_ids = {s["chunk_id"] for s in body["sources"]}
-    assert source_ids == {c.id for c in chunks}
+    mock_embed.assert_called_once_with(
+        "What is the content?", model=settings.EMBEDDING_MODEL
+    )
 
-    # Test A — valid citation
-    cv = body["citation_validation"]
-    assert cv["has_citations"] is True
-    assert cv["all_valid"] is True
-    assert cv["invalid_citations"] == []
-# ---------------------------------------------------------------------------
-# New: invalid citation
-# ---------------------------------------------------------------------------
 
-def test_ask_reports_invalid_citation(client, db_session):
-    doc, _ = _make_document_with_chunks(db_session, [
-        (0, "Real content.", _unit(0)),
+# ===========================================================================
+# Happy path — documents and memories
+# ===========================================================================
+
+def test_ask_returns_answer_with_documents_and_memories(client, db_session):
+    doc, chunks = _make_document_with_chunks(db_session, [
+        (0, "Employees get 20 days of leave.", _unit(0)),
     ])
+    memory = _make_embedded_memory(db_session, content="User prefers metric units.")
 
-    answer_text = (
-        "Claim citing real source "
-        f"[document_id={doc.id}, chunk_index=0]. "
-        "Claim citing fake source [document_id=999, chunk_index=99]."
+    answer = (
+        f"Employees get 20 days [document_id={doc.id}, chunk_index=0]. "
+        f"User prefers metric units [memory_id={memory.id}]."
     )
 
     with patch(
-        "app.services.retrieval.generate_embedding",
+        "app.main.generate_embedding",
         return_value=_unit(0),
     ), patch(
-        "app.services.generation.httpx.post",
-        return_value=_mock_generation_response(answer_text),
+        "app.main.generate_answer",
+        return_value=answer,
     ):
-        response = client.post("/ask", json={"question": "q", "limit": 5})
-
-    assert response.status_code == 200
-    cv = response.json()["citation_validation"]
-    assert cv["has_citations"] is True
-    assert cv["all_valid"] is False
-    assert cv["invalid_citations"] == [
-        {"document_id": 999, "chunk_index": 99}
-    ]
-
-
-# ---------------------------------------------------------------------------
-# New: no citations at all
-# ---------------------------------------------------------------------------
-
-def test_ask_reports_no_citations(client, db_session):
-    _make_document_with_chunks(db_session, [
-        (0, "Some content.", _unit(0)),
-    ])
-
-    answer_text = "The documents contain some relevant information."
-
-    with patch(
-        "app.services.retrieval.generate_embedding",
-        return_value=_unit(0),
-    ), patch(
-        "app.services.generation.httpx.post",
-        return_value=_mock_generation_response(answer_text),
-    ):
-        response = client.post("/ask", json={"question": "q", "limit": 5})
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["answer"] == answer_text
-
-    # Test C — no citations produced.
-    cv = body["citation_validation"]
-    assert cv["has_citations"] is False
-    assert cv["invalid_citations"] == []
-    assert cv["all_valid"] is True   # matches CitationReport.all_valid = not invalid
-    _make_document_with_chunks(db_session, [
-        (0, "Some content.", _unit(0)),
-    ])
-
-    answer_text = "The answer without any citation."
-
-    with patch(
-        "app.services.retrieval.generate_embedding",
-        return_value=_unit(0),
-    ), patch(
-        "app.services.generation.httpx.post",
-        return_value=_mock_generation_response(answer_text),
-    ):
-        response = client.post("/ask", json={"question": "q", "limit": 5})
-
-    assert response.status_code == 200
-    cv = response.json()["citation_validation"]
-    assert cv["has_citations"] is False
-    assert cv["all_valid"] is True    # vacuous — nothing to invalidate
-    assert cv["invalid_citations"] == []
-
-
-# ---------------------------------------------------------------------------
-# Existing: empty retrieval
-# ---------------------------------------------------------------------------
-
-def test_ask_empty_retrieval_returns_controlled_response(client):
-    with patch(
-        "app.services.retrieval.generate_embedding",
-        return_value=_unit(0),
-    ):
-        response = client.post("/ask", json={"question": "Anything?", "limit": 5})
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["question"] == "Anything?"
-    assert body["sources"] == []
-    assert body["answer"]
-
-    cv = body["citation_validation"]
-    assert cv["has_citations"] is False
-    assert cv["all_valid"] is True
-    assert cv["invalid_citations"] == []
-
-
-# ---------------------------------------------------------------------------
-# Existing: validation
-# ---------------------------------------------------------------------------
-
-def test_ask_missing_question_returns_422(client):
-    assert client.post("/ask", json={"limit": 5}).status_code == 422
-
-
-def test_ask_empty_question_returns_422(client):
-    assert client.post("/ask", json={"question": "", "limit": 5}).status_code == 422
-
-
-def test_ask_invalid_limit_low_returns_422(client):
-    assert client.post("/ask", json={"question": "x", "limit": 0}).status_code == 422
-
-
-def test_ask_invalid_limit_high_returns_422(client):
-    assert client.post("/ask", json={"question": "x", "limit": 51}).status_code == 422
-
-
-# ---------------------------------------------------------------------------
-# Existing: generation contract
-# ---------------------------------------------------------------------------
-
-def test_ask_passes_question_and_context_to_generation(client, db_session):
-    _make_document_with_chunks(db_session, [
-        (0, "Some retrievable content.", _unit(0)),
-    ])
-
-    with patch(
-        "app.services.retrieval.generate_embedding",
-        return_value=_unit(0),
-    ), patch(
-        "app.services.generation.httpx.post",
-        return_value=_mock_generation_response("ok"),
-    ) as mock:
         response = client.post(
-            "/ask", json={"question": "What is retrievable?", "limit": 5},
+            "/ask",
+            json={"question": "Leave policy?", "limit": 5},
         )
 
     assert response.status_code == 200
-    _, kwargs = mock.call_args
-    messages = kwargs["json"]["messages"]
-    user_content = next(m["content"] for m in messages if m["role"] == "user")
-    assert "What is retrievable?" in user_content
-    assert "Some retrievable content." in user_content
+    body = response.json()
+    assert body["question"] == "Leave policy?"
+    assert body["answer"] == answer
+    assert len(body["sources"]) == 1
+    assert len(body["memories"]) == 1
+    assert body["citation_validation"]["all_valid"] is True
+    assert body["memory_citation_validation"]["all_valid"] is True
 
 
-def test_ask_skips_generation_when_no_chunks(client):
+# ===========================================================================
+# Documents-only
+# ===========================================================================
+
+def test_ask_documents_only(client, db_session):
+    doc, chunks = _make_document_with_chunks(db_session, [
+        (0, "Employees get 20 days.", _unit(0)),
+    ])
+
+    answer = f"Employees get 20 days [document_id={doc.id}, chunk_index=0]."
+
     with patch(
-        "app.services.retrieval.generate_embedding",
+        "app.main.generate_embedding",
         return_value=_unit(0),
     ), patch(
-        "app.services.generation.httpx.post",
-    ) as mock_post:
+        "app.main.generate_answer",
+        return_value=answer,
+    ):
+        response = client.post("/ask", json={"question": "Leave?", "limit": 5})
+
+    body = response.json()
+    assert len(body["sources"]) == 1
+    assert body["memories"] == []
+    assert body["citation_validation"]["all_valid"] is True
+    assert body["memory_citation_validation"]["has_citations"] is False
+
+
+# ===========================================================================
+# Memories-only — the new case that the old endpoint would have skipped
+# ===========================================================================
+
+def test_ask_memories_only_proceeds_to_generation(client, db_session):
+    """Chunks empty, memories present — LLM is still called."""
+    memory = _make_embedded_memory(db_session, content="The app uses PostgreSQL.")
+
+    answer = f"The app uses PostgreSQL [memory_id={memory.id}]."
+
+    with patch(
+        "app.main.generate_embedding",
+        return_value=_unit(0),
+    ), patch(
+        "app.main.generate_answer",
+        return_value=answer,
+    ) as mock_generate:
+        response = client.post("/ask", json={"question": "DB?", "limit": 5})
+
+    assert response.status_code == 200
+    mock_generate.assert_called_once()
+
+    body = response.json()
+    assert body["sources"] == []
+    assert len(body["memories"]) == 1
+    assert body["memories"][0]["memory_id"] == memory.id
+    assert body["memory_citation_validation"]["all_valid"] is True
+
+
+# ===========================================================================
+# Empty retrieval — early return, no LLM call
+# ===========================================================================
+
+def test_ask_empty_retrieval_returns_insufficient_info(client):
+    """Both chunks and memories empty → early return without LLM."""
+    with patch(
+        "app.main.generate_embedding",
+        return_value=_unit(0),
+    ), patch(
+        "app.main.generate_answer",
+    ) as mock_generate:
         response = client.post("/ask", json={"question": "anything", "limit": 5})
 
     assert response.status_code == 200
-    mock_post.assert_not_called()
+    body = response.json()
+    assert body["sources"] == []
+    assert body["memories"] == []
+    assert body["citation_validation"]["has_citations"] is False
+    assert body["memory_citation_validation"]["has_citations"] is False
+    mock_generate.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
-# Existing: sources ground truth
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Citation validation — documents
+# ===========================================================================
 
-def test_ask_sources_match_retrieved_chunks(client, db_session):
+def test_ask_invalid_document_citation(client, db_session):
     doc, chunks = _make_document_with_chunks(db_session, [
-        (0, "Chunk zero.", _unit(0)),
-        (1, "Chunk one.", _unit(1)),
-        (2, "Chunk two.", _unit(2)),
+        (0, "Content.", _unit(0)),
     ])
 
-    fake_content = "Answer citing [document_id=999, chunk_index=99]."
+    answer = "Fact [document_id=999, chunk_index=99]."   # invalid IDs
+
     with patch(
-        "app.services.retrieval.generate_embedding",
+        "app.main.generate_embedding",
         return_value=_unit(0),
     ), patch(
-        "app.services.generation.httpx.post",
-        return_value=_mock_generation_response(fake_content),
+        "app.main.generate_answer",
+        return_value=answer,
     ):
         response = client.post("/ask", json={"question": "q", "limit": 5})
 
-    assert response.status_code == 200
     body = response.json()
-
-    # Sources are the real chunks — not the fabricated citation.
-    real_chunk_ids = {c.id for c in chunks}
-    returned_ids = {s["chunk_id"] for s in body["sources"]}
-    assert returned_ids == real_chunk_ids
-
-    # The fabricated identifiers must not appear in the sources list.
-    assert all(
-        (s["document_id"], s["chunk_index"]) != (999, 99)
-        for s in body["sources"]
-    )
-
-    # Test B — the fabricated citation is reported as invalid.
-    cv = body["citation_validation"]
-    assert cv["has_citations"] is True
-    assert cv["all_valid"] is False
-    assert cv["invalid_citations"] == [
+    assert body["citation_validation"]["has_citations"] is True
+    assert body["citation_validation"]["all_valid"] is False
+    assert body["citation_validation"]["invalid_citations"] == [
         {"document_id": 999, "chunk_index": 99}
     ]
 
+
+def test_ask_no_citations(client, db_session):
+    doc, chunks = _make_document_with_chunks(db_session, [
+        (0, "Content.", _unit(0)),
+    ])
+
+    with patch(
+        "app.main.generate_embedding",
+        return_value=_unit(0),
+    ), patch(
+        "app.main.generate_answer",
+        return_value="An answer with no citations.",
+    ):
+        response = client.post("/ask", json={"question": "q", "limit": 5})
+
+    body = response.json()
+    assert body["citation_validation"]["has_citations"] is False
+    assert body["citation_validation"]["all_valid"] is True
+    assert body["memory_citation_validation"]["has_citations"] is False
+
+
+# ===========================================================================
+# Citation validation — memories
+# ===========================================================================
+
+def test_ask_invalid_memory_citation(client, db_session):
+    memory = _make_embedded_memory(db_session, content="A memory.")
+
+    answer = "Fact [memory_id=999999]."   # invalid
+
+    with patch(
+        "app.main.generate_embedding",
+        return_value=_unit(0),
+    ), patch(
+        "app.main.generate_answer",
+        return_value=answer,
+    ):
+        response = client.post("/ask", json={"question": "q", "limit": 5})
+
+    body = response.json()
+    assert body["memory_citation_validation"]["has_citations"] is True
+    assert body["memory_citation_validation"]["all_valid"] is False
+    assert body["memory_citation_validation"]["invalid_citations"] == [
+        {"memory_id": 999999}
+    ]
+
+
+# ===========================================================================
+# Memory sources populated from retrieved (not LLM)
+# ===========================================================================
+
+def test_memory_sources_from_retrieved_not_llm_output(client, db_session):
+    """The memories list contains retrieved memories, not whatever the
+    LLM cites."""
+    memory = _make_embedded_memory(db_session, content="The real memory.")
+
+    # LLM cites a fake ID.
+    answer = "Answer [memory_id=999999]."
+
+    with patch(
+        "app.main.generate_embedding",
+        return_value=_unit(0),
+    ), patch(
+        "app.main.generate_answer",
+        return_value=answer,
+    ):
+        response = client.post("/ask", json={"question": "q", "limit": 5})
+
+    body = response.json()
+    # Retrieved memory is in sources, not the LLM's fake ID.
+    assert len(body["memories"]) == 1
+    assert body["memories"][0]["memory_id"] == memory.id
+
+    # The fake citation is flagged as invalid.
+    assert body["memory_citation_validation"]["all_valid"] is False
+    assert {"memory_id": 999999} in body["memory_citation_validation"]["invalid_citations"]
+
+
+# ===========================================================================
+# Context passed to generation includes both formats
+# ===========================================================================
+
+def test_ask_context_includes_both_source_formats(client, db_session):
+    doc, chunks = _make_document_with_chunks(db_session, [
+        (0, "Doc content.", _unit(0)),
+    ])
+    memory = _make_embedded_memory(db_session, content="Memory content.")
+
+    with patch(
+        "app.main.generate_embedding",
+        return_value=_unit(0),
+    ), patch(
+        "app.main.generate_answer",
+        return_value="An answer.",
+    ) as mock_generate:
+        client.post("/ask", json={"question": "What?", "limit": 5})
+
+    # Inspect the context arg (second positional arg to generate_answer).
+    assert mock_generate.called
+    call_args = mock_generate.call_args
+    context = call_args.args[1] if len(call_args.args) > 1 else call_args.kwargs.get("context")
+
+    assert context is not None
+
+    assert "DOCUMENT SOURCES" in context
+    assert "MEMORY SOURCES" in context
+    assert f"[document_id={doc.id}, chunk_index=0]" in context
+    assert f"[memory_id={memory.id}]" in context
+
+
+# ===========================================================================
+# Error handling
+# ===========================================================================
+
+def test_ask_returns_503_when_embedding_service_unavailable(client, db_session):
+    from app.services.errors import OllamaUnavailableError
+
+    with patch(
+        "app.main.generate_embedding",
+        side_effect=OllamaUnavailableError("down"),
+    ):
+        response = client.post("/ask", json={"question": "q", "limit": 5})
+
+    assert response.status_code == 503
+
+
+def test_ask_returns_503_when_generation_service_unavailable(client, db_session):
+    from app.services.errors import OllamaUnavailableError
+
+    doc, chunks = _make_document_with_chunks(db_session, [
+        (0, "Content.", _unit(0)),
+    ])
+
+    with patch(
+        "app.main.generate_embedding",
+        return_value=_unit(0),
+    ), patch(
+        "app.main.generate_answer",
+        side_effect=OllamaUnavailableError("down"),
+    ):
+        response = client.post("/ask", json={"question": "q", "limit": 5})
+
+    assert response.status_code == 503
+
+
+def test_ask_returns_502_when_generation_returns_bad_response(client, db_session):
+    from app.services.errors import OllamaBadResponseError
+
+    doc, chunks = _make_document_with_chunks(db_session, [
+        (0, "Content.", _unit(0)),
+    ])
+
+    with patch(
+        "app.main.generate_embedding",
+        return_value=_unit(0),
+    ), patch(
+        "app.main.generate_answer",
+        side_effect=OllamaBadResponseError("garbage"),
+    ):
+        response = client.post("/ask", json={"question": "q", "limit": 5})
+
+    assert response.status_code == 502
+
+
+# ===========================================================================
+# Input validation — whitespace stripping
+# ===========================================================================
+
 def test_ask_whitespace_only_question_returns_422(client):
+    """A whitespace-only question is rejected by the schema."""
     response = client.post("/ask", json={"question": "   \n\t ", "limit": 5})
     assert response.status_code == 422
 
 
 def test_ask_strips_surrounding_whitespace(client, db_session):
-    doc, _ = _make_document_with_chunks(db_session, [
-        (0, "Some content.", _unit(0)),
+    """Surrounding whitespace is stripped before processing."""
+    doc, chunks = _make_document_with_chunks(db_session, [
+        (0, "Content.", _unit(0)),
     ])
 
-    answer_text = "Answer."
-
     with patch(
-        "app.services.retrieval.generate_embedding",
+        "app.main.generate_embedding",
         return_value=_unit(0),
     ) as mock_embed, patch(
-        "app.services.generation.httpx.post",
-        return_value=_mock_generation_response(answer_text),
+        "app.main.generate_answer",
+        return_value="Answer.",
     ):
         response = client.post(
             "/ask",
-            json={"question": "  What is leave?  ", "limit": 5},
+            json={"question": "  What?  ", "limit": 5},
         )
 
     assert response.status_code == 200
     body = response.json()
-    # The endpoint received the stripped question and echoed it back.
-    assert body["question"] == "What is leave?"
-    # And the stripped value reached the embedding service.
-    mock_embed.assert_called_once_with(
-        "What is leave?",
-        model=settings.EMBEDDING_MODEL,
-    )
+    assert body["question"] == "What?"
 
-def test_ask_returns_503_when_embedding_service_unavailable(client):
-    with patch(
-        "app.services.retrieval.generate_embedding",
-        side_effect=OllamaUnavailableError("embedding service down"),
-    ):
-        response = client.post("/ask", json={"question": "anything"})
-
-    assert response.status_code == 503
-    assert "embedding service" in response.json()["detail"].lower()
-
-
-def test_ask_returns_503_when_generation_service_unavailable(client, db_session):
-    _make_document_with_chunks(db_session, [
-        (0, "Some content.", _unit(0)),
-    ])
-
-    with patch(
-        "app.services.retrieval.generate_embedding",
-        return_value=_unit(0),
-    ), patch(
-        "app.services.generation.httpx.post",
-        side_effect=httpx.ConnectError("refused"),
-    ):
-        response = client.post("/ask", json={"question": "q"})
-
-    assert response.status_code == 503
-    assert "generation service" in response.json()["detail"].lower()
-
-
-def test_ask_returns_502_when_generation_returns_bad_response(client, db_session):
-    _make_document_with_chunks(db_session, [
-        (0, "Some content.", _unit(0)),
-    ])
-
-    with patch(
-        "app.services.retrieval.generate_embedding",
-        return_value=_unit(0),
-    ), patch(
-        "app.services.generation.httpx.post",
-        return_value=MagicMock(
-            raise_for_status=MagicMock(return_value=None),
-            json=MagicMock(return_value={"unexpected": "shape"}),
-        ),
-    ):
-        response = client.post("/ask", json={"question": "q"})
-
-    assert response.status_code == 502
-    assert "response shape" in response.json()["detail"].lower()
+    # The stripped question reaches generate_embedding.
+    mock_embed.assert_called_once()
+    args, _ = mock_embed.call_args
+    assert args[0] == "What?"

@@ -15,6 +15,7 @@ from app.services.document_processing import (
 )
 from app.services.errors import OllamaUnavailableError
 from app.services.memory_consolidation_service import MemoryConsolidationResult
+from app.services.memory_extraction import _LLMMemoryCandidate
 
 
 # ---------------------------------------------------------------------------
@@ -229,20 +230,11 @@ def test_process_document_does_not_commit(db_session):
 def test_stage_3_failure_rollback_with_real_writes(db_session):
     """A failure during consolidation leaves no claims or memories after
     the caller rolls back. Real services run; LLM calls are mocked at
-    the service boundary.
+    the service boundary (including memory candidate extraction so a
+    memory is created and the consolidation loop executes)."""
 
-    Verifies:
-      - Claims are created by stage 1 (real writes).
-      - Memories are created by stage 2 (real writes).
-      - Stage 3 raises.
-      - Caller rollback removes all created claims and memories.
-      - The pre-existing committed document and chunks survive.
-    """
     doc = _make_document_with_chunks(db_session, n_chunks=1)
     doc_id = doc.id
-    chunk_ids = list(db_session.scalars(
-        select(DocumentChunk.id).where(DocumentChunk.document_id == doc_id)
-    ).all())
 
     def fake_extract_claims(text, document_id, chunk_index, *, model=None):
         return [
@@ -257,6 +249,16 @@ def test_stage_3_failure_rollback_with_real_writes(db_session):
     def fake_generate_embedding(text, *, model=None):
         return [0.1] * 768
 
+    # A candidate so extract_memories_for_claims creates at least one
+    # memory — otherwise the consolidation loop never runs and the
+    # consolidate_memory mock never fires.
+    fake_candidate = _LLMMemoryCandidate(
+        claim_index=0,
+        memory_type=MemoryType.FACT,
+        content="A test memory.",
+        confidence=0.9,
+    )
+
     with patch(
         "app.services.claim_extraction.extract_claims",
         side_effect=fake_extract_claims,
@@ -270,13 +272,15 @@ def test_stage_3_failure_rollback_with_real_writes(db_session):
         "app.services.memory_embedding.generate_embedding",
         side_effect=fake_generate_embedding,
     ), patch(
+        "app.services.memory_extraction.extract_memory_candidates",
+        return_value=[fake_candidate],
+    ), patch(
         "app.services.document_processing.consolidate_memory",
         side_effect=RuntimeError("stage 3 fail"),
     ):
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="stage 3 fail"):
             process_document(db_session, doc)
 
-    # Rollback (as the endpoint does).
     db_session.rollback()
 
     # No claims, no memories from the failed pipeline.
