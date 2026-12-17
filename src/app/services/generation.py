@@ -29,6 +29,10 @@ Rules:
    - For a claim from a document: append [document_id=X, chunk_index=Y].
    - For a claim from a memory: append [memory_id=N].
    - If a claim draws from both a document and a memory, cite both.
+   - When multiple sources support the same claim, use a SEPARATE
+     citation for each source — do not combine them into one bracket:
+       CORRECT: [document_id=5, chunk_index=0] [document_id=6, chunk_index=0]
+       WRONG:   [document_id=5, chunk_index=0, document_id=6, chunk_index=0]
 4. Use whichever source types are relevant. Answer using documents
    only, memories only, or a combination — whatever the context
    provides. Do not force citations from a source type that has no
